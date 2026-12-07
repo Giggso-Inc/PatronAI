@@ -39,6 +39,9 @@ CATEGORY_MULTIPLIER = {
     "container_image":      0.8,
     "tool_registration":    0.7,
     "shell_history":        0.5,
+    # Coverage gaps: the agent could not read a source. Not AI use — no risk.
+    "browser_unreadable":    0.0,
+    "mcp_config_unreadable": 0.0,
 }
 
 # ── Occurrence dampening — seen 100× is worse than once, not 100× worse.

@@ -1,7 +1,7 @@
 # =============================================================
 # FRAGMENT: scan_browsers.py.frag
-# VERSION: 1.1.0
-# UPDATED: 2026-11-10
+# VERSION: 1.2.0
+# UPDATED: 2026-12-07
 # OWNER: Giggso Inc (Ravi Venugopal)
 # PURPOSE: Multi-browser × multi-OS history scan.
 #          macOS: Safari, Chrome, Firefox, Edge, Brave, Arc, Opera, Vivaldi.
@@ -9,12 +9,22 @@
 #          (Windows handled by scan_browsers.ps1.frag.)
 #          7-day window. Matches the ENDPOINT_SCAN unauthorised-domain regex.
 #
+# Timestamp epoch reference (critical for correct 7-day window):
+#   Firefox  — microseconds since Unix epoch (1970-01-01). Query correct as-is.
+#   Chrome   — microseconds since WebKit epoch (1601-01-01).
+#              Offset: +11,644,473,600 seconds vs Unix epoch.
+#              Fix: WHERE last_visit_time > (strftime('%s','now')-604800+11644473600)*1000000
+#   Safari   — seconds since Core Data epoch (2001-01-01).
+#              Offset: -978,307,200 seconds vs Unix epoch.
+#              Fix: WHERE v.visit_time > (strftime('%s','now')-978307200-604800)
 # AUDIT LOG:
 #   v1.0.0  2026-04-25  Initial. Group 2.B — multi-browser path expansion.
 #   v1.1.0  2026-11-10  Fix Chrome WebKit epoch (+11644473600 s offset) and
 #                       Safari Core Data epoch (-978307200 s offset). Both
 #                       bugs caused D6 to be incorrect: Chrome returned ALL
 #                       history; Safari returned zero results.
+#   v1.2.0  2026-12-07  Read every profile; report unreadable history
+#                       (macOS Safari without Full Disk Access).
 # =============================================================
 
 _UNAUTH_DOMAIN_RE = re.compile(
@@ -88,7 +98,8 @@ def _browser_paths() -> dict:
 
 
 def _all_profiles(browser: str, db) -> list:
-    """v1.2.0: read every profile, not just Default / the first Firefox one."""
+    """Every profile DB for a browser: Chromium Default + "Profile N" beside it,
+    every Firefox */places.sqlite. Falls back to the configured path."""
     if not db:
         return []
     db = Path(db)

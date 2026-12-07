@@ -1,21 +1,35 @@
 # =============================================================
 # FRAGMENT: scan_mcp_configs.py.frag
 # PROJECT: PatronAI — Phase 1A
-# VERSION: 2.0.0
-# UPDATED: 2026-11-10
+# VERSION: 3.0.0
+# UPDATED: 2026-12-07
 # OWNER: Giggso Inc (Ravi Venugopal)
+# PURPOSE: Real MCP-server inventory from the config files AI clients keep
+#          on disk. One `mcp_server` finding per server, with redacted
+#          metadata (server name + command basename + arg FLAGS only — no
+#          values) and a SHA-256 for change detection. Parsing lives in
+#          scan_mcp_config_parse.py.frag; tool enumeration in
+#          scan_mcp_enumerate.py.frag — both precede this in FRAGMENT_ORDER.
+#          Privacy: every finding passes through the shared redactor; any
+#          finding still carrying a secret after redaction is dropped.
 # AUDIT LOG:
 #   v1.0.0  2026-04-26  Initial. Phase 1A.
 #   v2.0.0  2026-11-10  D1: add ~/.claude/settings.json (Claude Code).
 #                       D2: delegates to scan_mcp_enumerate.py.frag.
 #   v3.0.0  2026-12-07  D1: ~/.claude.json (+ per-project), Codex TOML,
 #                       Windsurf, VS Code mcp.json ("servers"), real Cline path.
+#                       ~/.claude.json digest covers server definitions only.
+#                       Unreadable Codex config reported, not skipped.
 # =============================================================
 
-import hashlib
+# Files that also hold the client's own state; their whole-file hash changes
+# on every run, so their digest covers only the server definitions.
+_MIXED_STATE_CONFIGS = {".claude.json"}
+
 
 def _mcp_config_paths() -> list:
-    """Per-OS list of (host_label, config_path) candidates."""
+    """Per-OS list of (host_label, config_path) candidates. Order is only
+    for deterministic output; it is not security-relevant."""
     h = Path.home()
     common = [
         ("claude_code",        h / ".claude.json"),
@@ -43,6 +57,7 @@ def _mcp_config_paths() -> list:
                        "globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"))
     return [("claude_desktop", desktop)] + common + editor
 
+
 def _hash_file_bytes(p: Path) -> str:
     """Compute SHA-256 of a file's raw bytes, or '' on read error."""
     try:
@@ -50,12 +65,15 @@ def _hash_file_bytes(p: Path) -> str:
     except Exception:
         return ""
 
+
 def _arg_flags_only(args) -> list:
-    """Take a list of MCP server args; keep only flag-shaped tokens"""
+    """Keep only flag-shaped MCP server args (start with '-'); drop values,
+    paths and URLs that could leak. Capped at 12 flags per server."""
     if not isinstance(args, list):
         return []
     flags = [a for a in args if isinstance(a, str) and a.startswith("-")]
     return flags[:12]
+
 
 def _env_keys_only(env) -> list:
     """Take a dict of env vars; return only the KEYS, never values."""
@@ -63,54 +81,32 @@ def _env_keys_only(env) -> list:
         return []
     return sorted(env.keys())[:24]
 
+
 def _command_basename(cmd) -> str:
     """Reduce a full command path to its leaf executable name."""
     if not isinstance(cmd, str) or not cmd:
         return ""
     return Path(cmd).name
 
-def _load_mcp_servers(path: Path) -> dict:
-    """Return {server_name: spec} from one config file, whatever its shape."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except Exception:
-        return {}
-    if path.suffix == ".toml":
-        try:
-            import tomllib
-            data = tomllib.loads(text)
-        except Exception:
-            return {}
-        servers = data.get("mcp_servers") or {}
-        return servers if isinstance(servers, dict) else {}
-    try:
-        data = json.loads(text)
-    except Exception:
-        return {}
-    if not isinstance(data, dict):
-        return {}
-    merged: dict = {}
-    for key in ("mcpServers", "servers"):
-        block = data.get(key)
-        if isinstance(block, dict):
-            merged.update(block)
-    projects = data.get("projects")
-    if isinstance(projects, dict):
-        for proj in projects.values():
-            block = proj.get("mcpServers") if isinstance(proj, dict) else None
-            if isinstance(block, dict):
-                for name, spec in block.items():
-                    merged.setdefault(name, spec)
-    return merged
 
 def _parse_one_config(host: str, path: Path) -> list:
-    """Read one MCP config JSON; emit a finding per server. On any"""
+    """Read one MCP config file; emit a finding per server.
+
+    Any parse failure returns [] (never crashes the scan). A Codex TOML file
+    that this Python cannot read (no tomllib before 3.11) is reported as an
+    `mcp_config_unreadable` finding so the gap is visible."""
     if not path.exists():
         return []
+    if path.suffix == ".toml" and not _toml_available():
+        return [{"type": "mcp_config_unreadable", "mcp_host": host,
+                 "config_basename": path.name, "reason": "tomllib_unavailable"}]
     servers = _load_mcp_servers(path)
     if not servers:
         return []
-    config_sha = _hash_file_bytes(path)
+    if path.name in _MIXED_STATE_CONFIGS:
+        config_sha = _mcp_servers_digest(servers)
+    else:
+        config_sha = _hash_file_bytes(path)
     out: list = []
     for name, spec in servers.items():
         if not isinstance(spec, dict):
@@ -133,6 +129,7 @@ def _parse_one_config(host: str, path: Path) -> list:
             continue                                  # privacy gate — drop
         out.append(safe)
     return out
+
 
 def scan_mcp_configs() -> list:
     """Walk every known MCP config path; emit `mcp_server` findings."""

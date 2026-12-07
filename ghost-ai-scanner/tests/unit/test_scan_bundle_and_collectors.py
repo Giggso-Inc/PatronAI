@@ -97,7 +97,8 @@ def _write(p: Path, data) -> None:
 
 # ── D1 MCP servers ───────────────────────────────────────────────────────────
 
-_MCP_FRAGS = ("scan_redactor.py.frag", "scan_mcp_enumerate.py.frag", "scan_mcp_configs.py.frag")
+_MCP_FRAGS = ("scan_redactor.py.frag", "scan_mcp_enumerate.py.frag",
+              "scan_mcp_config_parse.py.frag", "scan_mcp_configs.py.frag")
 
 
 @pytest.mark.parametrize("os_name", ["darwin", "linux", "windows"])
@@ -129,13 +130,75 @@ def test_mcp_servers_found_in_all_real_client_locations(fake_home, monkeypatch, 
     assert any(f["server_name"] == "vscode-srv" and f["transport"] == "http" for f in found)
 
 
+def _claude_json(h: Path, state: dict, servers: dict, projects=None) -> None:
+    _write(h / ".claude.json", {**state, "mcpServers": servers, "projects": projects or {}})
+
+
+def test_claude_json_digest_ignores_non_mcp_state(fake_home, monkeypatch):
+    """Claude Code rewrites counters/caches in ~/.claude.json on every run;
+    the D7 digest must only move when MCP server definitions move."""
+    spec = {"command": "npx", "args": ["-y", "pkg"]}
+    ns = _exec_frags(fake_home, "linux", _MCP_FRAGS)
+    monkeypatch.setitem(ns, "_enumerate_mcp_tools", lambda _s, timeout=4.0: [])
+
+    def _sha():
+        return {f["config_sha256"] for f in ns["scan_mcp_configs"]() if f["config_basename"] == ".claude.json"}
+
+    _claude_json(fake_home, {"numStartups": 1, "tipsHistory": {"a": 1}}, {"srv": spec})
+    first = _sha()
+    _claude_json(fake_home, {"numStartups": 99, "tipsHistory": {"a": 7}, "cache": "x"}, {"srv": spec})
+    assert _sha() == first
+    _claude_json(fake_home, {"numStartups": 99}, {"srv": spec, "new-srv": spec})
+    assert _sha() != first
+
+
+def test_codex_toml_unreadable_is_reported(fake_home, monkeypatch):
+    _write(fake_home / ".codex/config.toml", '[mcp_servers.x]\ncommand = "uvx"\n')
+    ns = _exec_frags(fake_home, "linux", _MCP_FRAGS)
+    monkeypatch.setitem(ns, "_toml_available", lambda: False)
+    found = ns["scan_mcp_configs"]()
+    assert {"type": "mcp_config_unreadable", "mcp_host": "codex",
+            "config_basename": "config.toml", "reason": "tomllib_unavailable"} in found
+
+
+def test_same_named_project_servers_both_kept(fake_home, monkeypatch):
+    ns = _exec_frags(fake_home, "linux", _MCP_FRAGS)
+    monkeypatch.setitem(ns, "_enumerate_mcp_tools", lambda _s, timeout=4.0: [])
+    _claude_json(fake_home, {}, {}, projects={
+        "/work/api": {"mcpServers": {"db": {"command": "pg-mcp"}}},
+        "/work/web": {"mcpServers": {"db": {"command": "mysql-mcp"}}},
+    })
+    names = {f["server_name"]: f["command_basename"] for f in ns["scan_mcp_configs"]()}
+    assert set(names.values()) == {"pg-mcp", "mysql-mcp"}
+    assert "db" in names and "db (web)" in names
+
+
 # ── D4 processes ─────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("cmdline", ["claude.exe", "/usr/local/bin/codex exec", "Windsurf.exe", "aider --model x"])
-def test_coding_agent_processes_detected(fake_home, cmdline):
+@pytest.mark.parametrize("exe", ["claude", "claude.exe", "codex", "Windsurf.exe", "aider", "Cursor"])
+def test_coding_agent_processes_detected(fake_home, exe):
     ns = _exec_frags(fake_home, "linux", ("scan_processes.py.frag",))
-    ns["_process_command_lines"] = lambda: [cmdline]
-    assert ns["scan_processes"](), cmdline
+    ns["_process_command_lines"] = lambda: [exe]
+    assert ns["scan_processes"](), exe
+
+
+@pytest.mark.parametrize("exe", ["git", "bash", "zsh", "python3", "node", "Code Helper"])
+def test_ordinary_executables_not_reported(fake_home, exe):
+    ns = _exec_frags(fake_home, "linux", ("scan_processes.py.frag",))
+    ns["_process_command_lines"] = lambda: [exe]
+    assert ns["scan_processes"]() == [], exe
+
+
+def test_ps_arguments_are_not_matched(fake_home, monkeypatch):
+    """`ps -A -o comm=` gives the program only; a path is cut to its name, so
+    `git rebase --continue` or a path under /.claude/ is never a hit."""
+    ns = _exec_frags(fake_home, "darwin", ("scan_processes.py.frag",))
+    ps_out = "/usr/bin/git\n/bin/zsh\n/Users/me/.local/bin/claude\n"
+    fake_sp = type("SP", (), {"check_output": staticmethod(lambda *a, **k: ps_out),
+                              "DEVNULL": None})
+    monkeypatch.setitem(ns, "subprocess", fake_sp)
+    assert ns["_process_command_lines"]() == ["git", "zsh", "claude"]
+    assert [f["name"] for f in ns["scan_processes"]()] == ["claude"]
 
 
 # ── D5 packages ──────────────────────────────────────────────────────────────
@@ -189,7 +252,23 @@ def test_unreadable_history_is_reported(fake_home, monkeypatch):
             raise PermissionError("no full disk access")
         return real_open(p, *a, **k)
 
-    monkeypatch.setitem(ns["__builtins__"] if isinstance(ns["__builtins__"], dict) else ns, "open", _deny)
-    ns["open"] = _deny
+    ns["open"] = _deny          # fragment-local only; builtins stay untouched
     found = ns["scan_browsers"]()
     assert {"type": "browser_unreadable", "browser": "chromium"} in found
+
+
+# ── server side: coverage-gap findings ──────────────────────────────────────
+
+def test_unreadable_findings_are_low_named_and_riskless():
+    sys.path.insert(0, str(REPO / "src"))
+    from normalizer.agent_explode import explode_endpoint_findings
+    from scoring import scoring_weights as W
+    raw = {"token": "t", "timestamp": "2026-12-07T00:00:00Z", "findings": [
+        {"type": "browser_unreadable", "browser": "safari"},
+        {"type": "mcp_config_unreadable", "mcp_host": "codex", "config_basename": "c.toml"},
+    ]}
+    events = explode_endpoint_findings(raw, "acme", lambda e, r: None)
+    assert [e["severity"] for e in events] == ["LOW", "LOW"]
+    assert [e["process_name"] for e in events] == ["safari", "c.toml"]
+    assert W.CATEGORY_MULTIPLIER["browser_unreadable"] == 0.0
+    assert W.CATEGORY_MULTIPLIER["mcp_config_unreadable"] == 0.0

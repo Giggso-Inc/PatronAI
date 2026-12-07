@@ -1,13 +1,15 @@
 # =============================================================
 # FRAGMENT: scan_packages.py.frag
-# VERSION: 1.0.0
-# UPDATED: 2026-04-25
+# VERSION: 1.1.0
+# UPDATED: 2026-12-07
 # OWNER: Giggso Inc (Ravi Venugopal)
 # PURPOSE: Enumerate AI packages installed via pip / npm / brew.
 #          Filtered through AUTH_LIST so per-user whitelisted
 #          packages are suppressed. Returns finding dicts.
 # AUDIT LOG:
 #   v1.0.0  2026-04-25  Initial. Extracted from setup_agent.sh.template.
+#   v1.1.0  2026-12-07  python -m pip, pipx, uv, column-aware winget,
+#                       dpkg/snap/flatpak; npm scoped names kept.
 # =============================================================
 
 _AI_PKGS_RE = re.compile(
