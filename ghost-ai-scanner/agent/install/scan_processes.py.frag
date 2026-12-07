@@ -9,9 +9,13 @@
 #   v1.0.0  2026-04-25  Initial. Extracted from setup_agent.sh.template.
 # =============================================================
 
+# v1.1.0 (2026-12-07): add coding agents that were never detected (Claude
+# Code, Codex, Windsurf, Aider, Gemini CLI, Amazon Q, Cline, Continue).
+# `claude` matches the CLI/desktop binary and `claude.exe` on Windows.
 _AI_PROCS_RE = re.compile(
     r"\b(n8n|ollama|lm[._-]studio|lmstudio|gpt4all|jan|cursor|copilot|"
-    r"codeium|tabnine|msty|chatbox|typing-mind|flowise|langflow)\b",
+    r"codeium|tabnine|msty|chatbox|typing-mind|flowise|langflow|"
+    r"claude|codex|windsurf|aider|gemini-cli|amazon-q|q-developer|cline|continue)\b",
     re.IGNORECASE,
 )
 

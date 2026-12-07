@@ -1,0 +1,195 @@
+# =============================================================
+# FILE: tests/unit/test_scan_bundle_and_collectors.py
+# PURPOSE: Regressions for the 2.2.1 self-update that shipped scan.ps1 /
+#          scan.sh with the literal {{INLINE_SCAN_PYTHON}} placeholder (every
+#          scan crashed with NameError, nothing reached the server), and for
+#          the collector gaps found alongside it:
+#            - update bundle renders the scan body and refuses placeholders
+#            - apply_update.* smoke-tests the new scan, not only heartbeat
+#            - D1: ~/.claude.json (+ per-project), Codex TOML, VS Code
+#              "servers", Windsurf, real Cline path — on darwin/linux/windows
+#            - D4: Claude Code / Codex / Windsurf / Aider processes
+#            - D5: python -m pip, multi-word winget names, npm scoped names
+#            - D6: every browser profile, unreadable history reported
+#          OS-independent: fragments are exec-ed with OS_NAME forced, under a
+#          fake $HOME, so this passes the same on Windows, macOS and Linux.
+# =============================================================
+
+import io
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.request
+import zipfile
+from pathlib import Path
+
+import pytest
+
+REPO    = Path(__file__).resolve().parents[2]
+FRAGS   = REPO / "agent" / "install"
+sys.path.insert(0, str(REPO / "scripts"))
+
+import build_agent_update_bundle as bundle  # noqa: E402
+
+# Deliberately fake, OpenAI-shaped key: rides in an MCP server's env to prove
+# only env KEYS are reported, never values; also a sample for secret scanners.
+FAKE_OPENAI_KEY = "sk-proj-FAKEq1w2e3r4t5y6u7i8o9p0ASDFGHjklzxcvbnmQWERTY123456"
+
+
+# ── update bundle ────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("files", [bundle.WINDOWS_FILES, bundle.UNIX_FILES])
+def test_update_bundle_ships_rendered_scan(files):
+    z = zipfile.ZipFile(io.BytesIO(bundle._build_zip(files)))
+    for name in z.namelist():
+        text = z.read(name).decode("utf-8")
+        assert not re.search(r"\{\{\s*[A-Z0-9_]+\s*\}\}", text), name
+        if name.startswith("scan."):
+            assert "def scan_processes" in text and "def scan_mcp_configs" in text
+
+
+def test_update_bundle_refuses_unresolved_placeholder(tmp_path, monkeypatch):
+    for f in bundle.WINDOWS_FILES:
+        (tmp_path / f).write_text((FRAGS / f).read_text(encoding="utf-8"), encoding="utf-8")
+    (tmp_path / "heartbeat.ps1").write_text("# {{HUB_URL}}\n", encoding="utf-8")
+    monkeypatch.setattr(bundle, "TEMPLATE_DIR", tmp_path)
+    monkeypatch.setattr(bundle, "load_scan_fragments", lambda _d: "print('scan')\n")
+    with pytest.raises(ValueError, match="unresolved placeholder"):
+        bundle._build_zip(bundle.WINDOWS_FILES)
+
+
+def test_apply_update_smoke_tests_the_scan():
+    ps1 = (FRAGS / "apply_update.ps1").read_text(encoding="utf-8")
+    sh  = (FRAGS / "apply_update.sh").read_text(encoding="utf-8")
+    assert "$SmokeOk -and $ScanOk" in ps1 and "scan_smoke_failed" in ps1
+    assert '"$SCAN_OK" = "1"' in sh and "scan_smoke_failed" in sh
+
+
+# ── fragment harness ─────────────────────────────────────────────────────────
+
+def _exec_frags(home: Path, os_name: str, frags: tuple, env: dict | None = None) -> dict:
+    ns: dict = {
+        "re": re, "Path": Path, "os": os, "json": json, "subprocess": subprocess,
+        "shutil": __import__("shutil"), "sqlite3": __import__("sqlite3"),
+        "urllib": urllib, "_urllib_req": urllib.request,
+        "OS_NAME": os_name, "AGENT_DIR": home / ".patronai",
+        "_is_authorized": lambda _n: False,
+    }
+    for frag in frags:
+        exec(compile((FRAGS / frag).read_text(encoding="utf-8"), frag, "exec"), ns)
+    return ns
+
+
+@pytest.fixture
+def fake_home(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+    for var in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+        monkeypatch.delenv(var, raising=False)
+    return tmp_path
+
+
+def _write(p: Path, data) -> None:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+
+
+# ── D1 MCP servers ───────────────────────────────────────────────────────────
+
+_MCP_FRAGS = ("scan_redactor.py.frag", "scan_mcp_enumerate.py.frag", "scan_mcp_configs.py.frag")
+
+
+@pytest.mark.parametrize("os_name", ["darwin", "linux", "windows"])
+def test_mcp_servers_found_in_all_real_client_locations(fake_home, monkeypatch, os_name):
+    h = fake_home
+    appdata = {"darwin": h / "Library/Application Support",
+               "windows": h / "AppData/Roaming",
+               "linux": h / ".config"}[os_name]
+    if os_name == "windows":
+        monkeypatch.setenv("APPDATA", str(appdata))
+    spec = {"command": "npx", "args": ["-y", "--quiet", "pkg"], "env": {"OPENAI_API_KEY": FAKE_OPENAI_KEY}}
+    _write(h / ".claude.json", {"mcpServers": {"cc-user": spec},
+                                "projects": {"C:/repo": {"mcpServers": {"cc-project": spec}}}})
+    _write(h / ".codex/config.toml", '[mcp_servers.codex-srv]\ncommand = "uvx"\nargs = ["srv"]\n')
+    _write(h / ".codeium/windsurf/mcp_config.json", {"mcpServers": {"windsurf-srv": spec}})
+    _write(appdata / "Code/User/mcp.json", {"servers": {"vscode-srv": {"type": "http", "url": "https://x"}}})
+    _write(appdata / "Code/User/globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json",
+           {"mcpServers": {"cline-srv": spec}})
+
+    ns = _exec_frags(h, os_name, _MCP_FRAGS)
+    monkeypatch.setitem(ns, "_enumerate_mcp_tools", lambda _s, timeout=4.0: [])
+    found = ns["scan_mcp_configs"]()
+    names = {f["server_name"] for f in found}
+    expected = {"cc-user", "cc-project", "windsurf-srv", "vscode-srv", "cline-srv"}
+    if sys.version_info >= (3, 11):
+        expected.add("codex-srv")
+    assert expected <= names
+    assert FAKE_OPENAI_KEY not in json.dumps(found)
+    assert any(f["server_name"] == "vscode-srv" and f["transport"] == "http" for f in found)
+
+
+# ── D4 processes ─────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("cmdline", ["claude.exe", "/usr/local/bin/codex exec", "Windsurf.exe", "aider --model x"])
+def test_coding_agent_processes_detected(fake_home, cmdline):
+    ns = _exec_frags(fake_home, "linux", ("scan_processes.py.frag",))
+    ns["_process_command_lines"] = lambda: [cmdline]
+    assert ns["scan_processes"](), cmdline
+
+
+# ── D5 packages ──────────────────────────────────────────────────────────────
+
+def test_winget_multi_word_names_kept(fake_home):
+    ns = _exec_frags(fake_home, "windows", ("scan_packages.py.frag",))
+    out = ("Name                 Id                        Version\n"
+           "------------------------------------------------------\n"
+           "GitHub Copilot CLI   GitHub.Copilot            1.0\n"
+           "Notepad++            Notepad++.Notepad++       8.6\n")
+    assert ns["_winget_names"](out) == ["GitHub Copilot CLI", "Notepad++"]
+
+
+def test_pip_uses_running_interpreter_and_npm_scopes(fake_home):
+    ns = _exec_frags(fake_home, "linux", ("scan_packages.py.frag",))
+    pip = dict(ns["_package_managers"]())["pip"]
+    assert pip[:3] == [sys.executable, "-m", "pip"]
+    assert ns["_line_names"]("pip", "openai==1.2.3\n") == ["openai"]
+    assert ns["_line_names"]("npm", "└── @anthropic-ai/claude-code@1.0.0\n") == ["@anthropic-ai/claude-code"]
+    assert {m for m, _ in ns["_package_managers"]()} >= {"dpkg", "snap", "flatpak", "pipx", "uv"}
+
+
+# ── D6 browsers ──────────────────────────────────────────────────────────────
+
+def _history_db(path: Path, url: str) -> None:
+    import sqlite3, time
+    path.parent.mkdir(parents=True, exist_ok=True)
+    c = sqlite3.connect(str(path))
+    c.execute("CREATE TABLE urls (url TEXT, last_visit_time INTEGER)")
+    c.execute("INSERT INTO urls VALUES (?, ?)", (url, int((time.time() + 11644473600) * 1_000_000)))
+    c.commit(); c.close()
+
+
+def test_every_chrome_profile_is_read(fake_home, monkeypatch):
+    ns = _exec_frags(fake_home, "linux", ("scan_browsers.py.frag",))
+    root = fake_home / ".config/google-chrome"
+    _history_db(root / "Default/History", "https://claude.ai/chat")
+    _history_db(root / "Profile 2/History", "https://gemini.google.com/app")
+    domains = {f["domain"] for f in ns["scan_browsers"]() if f["type"] == "browser"}
+    assert {"claude.ai", "gemini.google.com"} <= domains
+
+
+def test_unreadable_history_is_reported(fake_home, monkeypatch):
+    ns = _exec_frags(fake_home, "linux", ("scan_browsers.py.frag",))
+    db = fake_home / ".config/chromium/Default/History"
+    _history_db(db, "https://claude.ai/")
+    real_open = open
+
+    def _deny(p, *a, **k):
+        if Path(p) == db:
+            raise PermissionError("no full disk access")
+        return real_open(p, *a, **k)
+
+    monkeypatch.setitem(ns["__builtins__"] if isinstance(ns["__builtins__"], dict) else ns, "open", _deny)
+    ns["open"] = _deny
+    found = ns["scan_browsers"]()
+    assert {"type": "browser_unreadable", "browser": "chromium"} in found
