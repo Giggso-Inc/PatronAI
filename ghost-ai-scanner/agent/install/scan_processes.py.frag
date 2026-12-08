@@ -17,7 +17,8 @@
 #                       match their script or `-m` module name, so npm/pip
 #                       installed tools (codex, n8n, langflow) are still seen.
 #                       Real binary names `gemini` and `q` match exactly.
-#                       `LM Studio` (with a space) matches.
+#                       `LM Studio` (with a space) matches. Windows: the same
+#                       script-name match via the process command line.
 # =============================================================
 
 _AI_PROCS_RE = re.compile(
@@ -33,9 +34,14 @@ _GENERIC_ENTRYPOINTS = {"cli", "index", "main", "bin", "cli.mjs"}
 _INTERPRETER_RE =re.compile(r"^(node|nodejs|deno|bun|python[\d.]*|pythonw|ruby)$", re.IGNORECASE)
 
 
+def _path_parts(p: str) -> list:
+    """Split a POSIX or Windows path on either separator."""
+    return [x for x in re.split(r"[\\/]", str(p).strip().strip('"')) if x]
+
+
 def _exe_stem(name: str) -> str:
     """File name of a path without a launcher extension (.exe, .js, .py ...)."""
-    leaf = Path(str(name).strip()).name
+    leaf = (_path_parts(name) or [""])[-1]
     return re.sub(r"\.(exe|js|mjs|cjs|py|sh|cmd|bat)$", "", leaf, flags=re.IGNORECASE)
 
 
@@ -45,17 +51,23 @@ def _interpreter_target(args_line: str) -> str:
     `node /usr/lib/node_modules/.bin/codex --flag` -> `codex`;
     `python3 -m langflow run` -> `langflow`. Only the program name is read:
     no argument other than the script/module name is kept."""
-    toks = args_line.split()
+    line = args_line.strip()
+    if line.startswith('"') and '"' in line[1:]:   # Windows: "C:\Program Files\node.exe" ...
+        end = line.index('"', 1)
+        toks = [line[1:end]] + line[end + 1:].split()
+    else:
+        toks = line.split()
     if not toks or not _INTERPRETER_RE.match(_exe_stem(toks[0])):
         return ""
-    rest = toks[1:]
+    rest = [t.strip('"') for t in toks[1:]]
     for i, tok in enumerate(rest):
         if tok == "-m" and i + 1 < len(rest):
             return rest[i + 1]
         if not tok.startswith("-"):
             stem = _exe_stem(tok)
-            if stem in _GENERIC_ENTRYPOINTS:        # .../claude-code/cli.js
-                return Path(tok).parent.name or stem
+            parts = _path_parts(tok)
+            if stem in _GENERIC_ENTRYPOINTS and len(parts) > 1:   # .../claude-code/cli.js
+                return parts[-2]
             return stem
     return ""
 
@@ -63,9 +75,10 @@ def _interpreter_target(args_line: str) -> str:
 def _process_command_lines() -> list:
     """Names of running programs, OS-aware (never their arguments).
 
-    Windows: tasklist image names. macOS/Linux: `ps -A -o comm=` reduced to
-    the file name, plus the script name of any interpreter-hosted process
-    from `ps -A -o args=`."""
+    Windows: tasklist image names plus, for node/python/deno/bun, the script
+    name from the process command line. macOS/Linux: `ps -A -o comm=` reduced to
+    the file name, plus the script name of interpreter-hosted processes from
+    `ps -A -o args=`."""
     if OS_NAME == "windows":
         try:
             out = subprocess.check_output(
@@ -74,8 +87,18 @@ def _process_command_lines() -> list:
             )
         except Exception:
             return []
-        return [ln.split(",", 1)[0].strip('"') for ln in out.splitlines() if ln]
-    names: list = []
+        names = [ln.split(",", 1)[0].strip('"') for ln in out.splitlines() if ln]
+        try:   # command lines of interpreter hosts, to see node/python hosted tools
+            out = subprocess.check_output(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 "Get-CimInstance Win32_Process | Where-Object { $_.Name -match "
+                 "'^(node|nodejs|python|pythonw|deno|bun)' } | ForEach-Object { $_.CommandLine }"],
+                stderr=subprocess.DEVNULL, text=True, timeout=10)
+            names += [t for t in (_interpreter_target(ln) for ln in out.splitlines()) if t]
+        except Exception:
+            pass
+        return names
+    names = []
     try:
         out = subprocess.check_output(["ps", "-A", "-o", "comm="],
                                       stderr=subprocess.DEVNULL, text=True, timeout=10)

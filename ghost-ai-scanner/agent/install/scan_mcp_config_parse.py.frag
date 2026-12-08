@@ -21,9 +21,28 @@
 #                       folders no longer overwrite each other).
 #                       _toml_declares_mcp: unreadable-Codex report only when the
 #                       file actually declares MCP servers.
+#                       Scan-wide 30 s budget for MCP tools/list enumeration.
 # =============================================================
 
 import hashlib
+import time
+
+
+_ENUM_BUDGET_S = 30.0                    # whole-scan cap on spawning servers for tools/list
+_enum_deadline = [float("inf")]          # set per scan by _start_enum_budget()
+
+
+def _start_enum_budget() -> None:
+    """Start the scan-wide clock; every later enumeration shares this budget."""
+    _enum_deadline[0] = time.monotonic() + _ENUM_BUDGET_S
+
+
+def _enumerate_within_budget(spec: dict) -> list:
+    """tools/list for one server, or [] once the scan-wide budget is spent
+    (each server alone is capped at 4 s, but many servers would add up)."""
+    if time.monotonic() >= _enum_deadline[0]:
+        return []
+    return _enumerate_mcp_tools(spec)
 
 
 def _toml_available() -> bool:

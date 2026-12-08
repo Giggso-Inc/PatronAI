@@ -261,6 +261,36 @@ def test_short_names_do_not_match_inside_other_programs(fake_home, exe):
     assert ns["scan_processes"]() == [], exe
 
 
+def test_windows_node_and_python_hosted_tools_are_detected(fake_home, monkeypatch):
+    """Windows tasklist only shows node.exe; the command line names the tool."""
+    ns = _exec_frags(fake_home, "windows", ("scan_processes.py.frag",))
+    cmdlines = ('"C:\\Program Files\\nodejs\\node.exe" C:\\Users\\me\\AppData\\Roaming\\npm'
+                '\\node_modules\\@openai\\codex\\bin\\codex.js --flag\n'
+                '"C:\\Python312\\python.exe" -m langflow run\n'
+                '"C:\\Program Files\\nodejs\\node.exe" C:\\srv\\web\\server.js --api-key ' + FAKE_OPENAI_KEY + '\n')
+
+    def _check_output(cmd, *a, **k):
+        return cmdlines if cmd[0] == "powershell" else '"node.exe","1","Console"\n"python.exe","2","Console"\n'
+
+    monkeypatch.setitem(ns, "subprocess", type("SP", (), {
+        "check_output": staticmethod(_check_output), "DEVNULL": None}))
+    assert sorted(f["name"] for f in ns["scan_processes"]()) == ["codex", "langflow"]
+    assert ns["_interpreter_target"]('"C:\\x\\node.exe" C:\\a\\claude-code\\cli.js') == "claude-code"
+
+
+def test_mcp_enumeration_stops_at_the_scan_wide_budget(fake_home, monkeypatch):
+    ns = _exec_frags(fake_home, "linux", _MCP_FRAGS)
+    calls = []
+    monkeypatch.setitem(ns, "_enumerate_mcp_tools", lambda s, timeout=4.0: calls.append(1) or [])
+    _claude_json(fake_home, {}, {"a": {"command": "x"}, "b": {"command": "y"}})
+    ns["scan_mcp_configs"]()
+    assert len(calls) == 2                      # within budget: every server is enumerated
+    calls.clear()
+    monkeypatch.setitem(ns, "_ENUM_BUDGET_S", 0.0)
+    found = ns["scan_mcp_configs"]()
+    assert calls == [] and {f["server_name"] for f in found} == {"a", "b"}   # still reported, no spawn
+
+
 def test_ps_arguments_are_not_matched(fake_home, monkeypatch):
     """`ps -A -o comm=` gives the program only; a path is cut to its name, so
     `git rebase --continue` or a path under /.claude/ is never a hit."""

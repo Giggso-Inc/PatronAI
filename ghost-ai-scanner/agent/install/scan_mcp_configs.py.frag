@@ -115,7 +115,7 @@ def _parse_one_config(host: str, path: Path) -> list:
     for name, spec in servers.items():
         if not isinstance(spec, dict):
             continue
-        tools = _enumerate_mcp_tools(spec)
+        tools = _enumerate_within_budget(spec)
         finding = {
             "type":             "mcp_server",
             "mcp_host":         host,
@@ -138,6 +138,7 @@ def _parse_one_config(host: str, path: Path) -> list:
 def scan_mcp_configs() -> list:
     """Walk every known MCP config path; emit `mcp_server` findings."""
     findings: list = []
+    _start_enum_budget()
     for host, path in _mcp_config_paths():
         try:
             findings.extend(_parse_one_config(host, path))
