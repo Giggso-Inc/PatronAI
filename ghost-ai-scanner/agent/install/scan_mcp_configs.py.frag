@@ -1,8 +1,8 @@
 # =============================================================
 # FRAGMENT: scan_mcp_configs.py.frag
 # PROJECT: PatronAI — Phase 1A
-# VERSION: 3.0.0
-# UPDATED: 2026-12-07
+# VERSION: 3.0.1
+# UPDATED: 2026-12-08
 # OWNER: Giggso Inc (Ravi Venugopal)
 # PURPOSE: Real MCP-server inventory from the config files AI clients keep
 #          on disk. One `mcp_server` finding per server, with redacted
@@ -20,6 +20,8 @@
 #                       Windsurf, VS Code mcp.json ("servers"), real Cline path.
 #                       ~/.claude.json digest covers server definitions only.
 #                       Unreadable Codex config reported, not skipped.
+#   v3.0.1  2026-12-08  Unreadable report only when the Codex file declares
+#                       mcp_servers.
 # =============================================================
 
 # Files that also hold the client's own state; their whole-file hash changes
@@ -98,6 +100,8 @@ def _parse_one_config(host: str, path: Path) -> list:
     if not path.exists():
         return []
     if path.suffix == ".toml" and not _toml_available():
+        if not _toml_declares_mcp(path):
+            return []                     # nothing to read: not a coverage gap
         return [{"type": "mcp_config_unreadable", "mcp_host": host,
                  "config_basename": path.name, "reason": "tomllib_unavailable"}]
     servers = _load_mcp_servers(path)

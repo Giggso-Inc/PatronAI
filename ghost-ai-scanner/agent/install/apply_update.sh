@@ -150,13 +150,20 @@ fi
 # reached the server. Without running a full scan (minutes, and it uploads),
 # check no placeholder survived and the embedded Python is non-empty and compiles.
 SCAN_OK=0
-if [ -f "$AGENT_DIR/scan.sh" ] && ! grep -qE '\{\{ *[A-Z0-9_]+ *\}\}' "$AGENT_DIR/scan.sh"; then
-  if sed -n "/^python3 << 'PYEOF'\$/,/^PYEOF\$/p" "$AGENT_DIR/scan.sh" | sed '1d;$d' |
-     python3 -c "import sys; s=sys.stdin.read(); assert s.strip(); compile(s, 'scan', 'exec')" 2>>"$LOG"; then
+SCAN_FAIL="scan_script_missing"
+if [ -f "$AGENT_DIR/scan.sh" ]; then
+  if grep -qE '\{\{ *[A-Z0-9_]+ *\}\}' "$AGENT_DIR/scan.sh"; then
+    SCAN_FAIL="placeholder_left"
+  elif ! command -v python3 >/dev/null 2>&1; then
+    SCAN_FAIL="python3_not_on_path"      # the scan itself needs python3 too
+  elif sed -n "/^python3 << 'PYEOF'\$/,/^PYEOF\$/p" "$AGENT_DIR/scan.sh" | sed '1d;$d' |
+       python3 -c "import sys; s=sys.stdin.read(); assert s.strip(); compile(s, 'scan', 'exec')" 2>>"$LOG"; then
     SCAN_OK=1
+  else
+    SCAN_FAIL="embedded_python_invalid"
   fi
 fi
-[ "$SCAN_OK" = "1" ] || _log "scan_smoke_failed" "\"to\":\"$TARGET_VERSION\""
+[ "$SCAN_OK" = "1" ] || _log "scan_smoke_failed" "\"to\":\"$TARGET_VERSION\"" "\"reason\":\"$SCAN_FAIL\""
 
 if [ "$SMOKE_OK" = "1" ] && [ "$SCAN_OK" = "1" ]; then
   _log "update_success" "\"from\":\"$CURRENT_VERSION\"" "\"to\":\"$TARGET_VERSION\""

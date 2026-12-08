@@ -170,7 +170,32 @@ def test_same_named_project_servers_both_kept(fake_home, monkeypatch):
     })
     names = {f["server_name"]: f["command_basename"] for f in ns["scan_mcp_configs"]()}
     assert set(names.values()) == {"pg-mcp", "mysql-mcp"}
-    assert "db" in names and "db (web)" in names
+    assert "db" in names and len(names) == 2
+
+
+def test_project_folder_names_never_leave_the_device(fake_home, monkeypatch):
+    """Colliding servers are tagged with a hash of the project path: the folder
+    name (which can carry a client name) is not sent, and two projects whose
+    folders share a name do not overwrite each other."""
+    ns = _exec_frags(fake_home, "linux", _MCP_FRAGS)
+    monkeypatch.setitem(ns, "_enumerate_mcp_tools", lambda _s, timeout=4.0: [])
+    _claude_json(fake_home, {}, {}, projects={
+        "/clients/acme/app": {"mcpServers": {"db": {"command": "pg-mcp"}}},
+        "/clients/globex/app": {"mcpServers": {"db": {"command": "mysql-mcp"}}},
+        "/clients/initech/app": {"mcpServers": {"db": {"command": "mongo-mcp"}}},
+    })
+    found = ns["scan_mcp_configs"]()
+    assert {f["command_basename"] for f in found} == {"pg-mcp", "mysql-mcp", "mongo-mcp"}
+    assert len({f["server_name"] for f in found}) == 3
+    blob = json.dumps(found)
+    assert "acme" not in blob and "globex" not in blob and "initech" not in blob
+
+
+def test_codex_unreadable_only_when_it_declares_mcp_servers(fake_home, monkeypatch):
+    ns = _exec_frags(fake_home, "linux", _MCP_FRAGS)
+    monkeypatch.setitem(ns, "_toml_available", lambda: False)
+    _write(fake_home / ".codex/config.toml", 'model = "gpt-5"\n[profiles.fast]\nmodel = "mini"\n')
+    assert ns["scan_mcp_configs"]() == []        # nothing to read: no false gap
 
 
 # ── D4 processes ─────────────────────────────────────────────────────────────
@@ -184,6 +209,53 @@ def test_coding_agent_processes_detected(fake_home, exe):
 
 @pytest.mark.parametrize("exe", ["git", "bash", "zsh", "python3", "node", "Code Helper"])
 def test_ordinary_executables_not_reported(fake_home, exe):
+    ns = _exec_frags(fake_home, "linux", ("scan_processes.py.frag",))
+    ns["_process_command_lines"] = lambda: [exe]
+    assert ns["scan_processes"]() == [], exe
+
+
+def _fake_ps(monkeypatch, ns, comm: str, args: str):
+    def _check_output(cmd, *a, **k):
+        return comm if "comm=" in cmd else args
+    monkeypatch.setitem(ns, "subprocess", type("SP", (), {
+        "check_output": staticmethod(_check_output), "DEVNULL": None}))
+
+
+@pytest.mark.parametrize("args,expected", [
+    ("node /usr/lib/node_modules/.bin/codex --full-auto", "codex"),
+    ("/usr/bin/node /opt/homebrew/bin/n8n start", "n8n"),
+    ("python3 -m langflow run --port 7860", "langflow"),
+    ("node /usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js", "claude"),
+])
+def test_interpreter_hosted_ai_tools_are_detected(fake_home, monkeypatch, args, expected):
+    ns = _exec_frags(fake_home, "darwin", ("scan_processes.py.frag",))
+    _fake_ps(monkeypatch, ns, comm="node\npython3\n", args=args + "\n")
+    assert [f["name"] for f in ns["scan_processes"]()] == [expected]
+
+
+def test_interpreter_hosted_ordinary_apps_are_not_reported(fake_home, monkeypatch):
+    """Only the script name is read: a flag value (here an OpenAI-shaped fake
+    key) is never a program name, and an ordinary node app is not an AI tool."""
+    ns = _exec_frags(fake_home, "darwin", ("scan_processes.py.frag",))
+    args = ("node /app/server.js --api-key " + FAKE_OPENAI_KEY + "\n"
+            "python3 -m http.server 8000\n"
+            "node --max-old-space-size=4096 /srv/web/index.js\n")
+    _fake_ps(monkeypatch, ns, comm="node\npython3\n", args=args)
+    assert ns["scan_processes"]() == []
+    assert FAKE_OPENAI_KEY not in json.dumps(ns["_process_command_lines"]())
+
+
+@pytest.mark.parametrize("exe,expected", [
+    ("gemini", "gemini"), ("q", "q"), ("LM Studio", "lm studio"), ("lm-studio", "lm-studio"),
+])
+def test_gemini_cli_amazon_q_and_lm_studio_binaries_match(fake_home, exe, expected):
+    ns = _exec_frags(fake_home, "linux", ("scan_processes.py.frag",))
+    ns["_process_command_lines"] = lambda: [exe]
+    assert [f["name"] for f in ns["scan_processes"]()] == [expected]
+
+
+@pytest.mark.parametrize("exe", ["quota", "qemu-system", "geminid-helper", "queue"])
+def test_short_names_do_not_match_inside_other_programs(fake_home, exe):
     ns = _exec_frags(fake_home, "linux", ("scan_processes.py.frag",))
     ns["_process_command_lines"] = lambda: [exe]
     assert ns["scan_processes"]() == [], exe
@@ -255,6 +327,37 @@ def test_unreadable_history_is_reported(fake_home, monkeypatch):
     ns["open"] = _deny          # fragment-local only; builtins stay untouched
     found = ns["scan_browsers"]()
     assert {"type": "browser_unreadable", "browser": "chromium"} in found
+
+
+def test_history_locked_by_a_running_browser_is_not_a_permission_gap(fake_home):
+    """Windows sharing violation (winerror 32): Chrome has the file open. That is
+    not a missing permission, so no browser_unreadable finding is raised."""
+    ns = _exec_frags(fake_home, "linux", ("scan_browsers.py.frag",))
+    db = fake_home / ".config/chromium/Default/History"
+    _history_db(db, "https://claude.ai/")
+    real_open = open
+
+    def _locked(p, *a, **k):
+        if Path(p) == db:
+            err = PermissionError(13, "being used by another process")
+            err.winerror = 32
+            raise err
+        return real_open(p, *a, **k)
+
+    ns["open"] = _locked
+    assert not [f for f in ns["scan_browsers"]() if f["type"] == "browser_unreadable"]
+
+
+# ── updater: the failing probe is named in the log ──────────────────────────
+
+def test_updater_logs_which_scan_probe_failed():
+    ps1 = (FRAGS / "apply_update.ps1").read_text(encoding="utf-8")
+    sh  = (FRAGS / "apply_update.sh").read_text(encoding="utf-8")
+    for reason in ("placeholder_left", "embedded_python_invalid"):
+        assert reason in ps1 and reason in sh
+    assert "python3_not_on_path" in sh and "python_not_on_path" in ps1
+    assert '"reason":\\"$SCAN_FAIL' in sh or '\\"reason\\":\\"$SCAN_FAIL' in sh
+    assert "reason = $ScanFail" in ps1
 
 
 # ── server side: coverage-gap findings ──────────────────────────────────────

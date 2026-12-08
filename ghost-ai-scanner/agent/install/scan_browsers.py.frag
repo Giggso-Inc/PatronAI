@@ -1,7 +1,7 @@
 # =============================================================
 # FRAGMENT: scan_browsers.py.frag
-# VERSION: 1.2.0
-# UPDATED: 2026-12-07
+# VERSION: 1.2.1
+# UPDATED: 2026-12-08
 # OWNER: Giggso Inc (Ravi Venugopal)
 # PURPOSE: Multi-browser × multi-OS history scan.
 #          macOS: Safari, Chrome, Firefox, Edge, Brave, Arc, Opera, Vivaldi.
@@ -23,8 +23,8 @@
 #                       Safari Core Data epoch (-978307200 s offset). Both
 #                       bugs caused D6 to be incorrect: Chrome returned ALL
 #                       history; Safari returned zero results.
-#   v1.2.0  2026-12-07  Read every profile; report unreadable history
-#                       (macOS Safari without Full Disk Access).
+#   v1.2.0  2026-12-07  Read every profile; report unreadable history (Safari FDA).
+#   v1.2.1  2026-12-08  A history file locked by a running browser is not unreadable.
 # =============================================================
 
 _UNAUTH_DOMAIN_RE = re.compile(
@@ -127,8 +127,9 @@ def scan_browsers() -> list:
             try:
                 with open(db, "rb"):
                     pass
-            except PermissionError:
-                unreadable.add(browser)
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) != 32:   # 32 = browser has it open
+                    unreadable.add(browser)
                 continue
             except Exception:
                 continue

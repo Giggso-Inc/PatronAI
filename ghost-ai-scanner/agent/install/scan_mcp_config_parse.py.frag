@@ -1,8 +1,8 @@
 # =============================================================
 # FRAGMENT: scan_mcp_config_parse.py.frag
 # PROJECT: PatronAI — Phase 1A
-# VERSION: 1.0.0
-# UPDATED: 2026-12-07
+# VERSION: 1.1.0
+# UPDATED: 2026-12-08
 # OWNER: Giggso Inc (Ravi Venugopal)
 # PURPOSE: Read MCP server definitions out of a client config file, whatever
 #          its shape, and produce a stable digest of just those definitions.
@@ -16,6 +16,11 @@
 #                         do not change the D7 fingerprint on every run
 #                       - _toml_available: lets the caller report a Codex
 #                         config it cannot read instead of skipping it silently
+#   v1.1.0  2026-12-08  Colliding project servers are tagged with a hash of the
+#                       project path, not its folder name (privacy; two same-named
+#                       folders no longer overwrite each other).
+#                       _toml_declares_mcp: unreadable-Codex report only when the
+#                       file actually declares MCP servers.
 # =============================================================
 
 import hashlib
@@ -30,11 +35,29 @@ def _toml_available() -> bool:
         return False
 
 
+def _toml_declares_mcp(path: Path) -> bool:
+    """True when a TOML config has an `mcp_servers` table (a cheap text check,
+    so an interpreter without tomllib only flags files that matter)."""
+    try:
+        return "mcp_servers" in path.read_text(encoding="utf-8")
+    except Exception:
+        return False
+
+
+def _project_tag(proj_path) -> str:
+    """Short, stable label for a project path: 8 hex chars of its SHA-256.
+
+    Folder names can carry client or project names and must not leave the
+    device; the hash keeps same-named folders apart without revealing them."""
+    return hashlib.sha256(str(proj_path).encode("utf-8")).hexdigest()[:8]
+
+
 def _merge_project_servers(merged: dict, projects) -> None:
     """Add ~/.claude.json per-project servers into `merged`.
 
     A name already taken by a different definition is kept as
-    "<name> (<project folder>)" so neither definition is lost."""
+    "<name> (<hash of project path>)" so neither definition is lost, even
+    when two projects share a folder name."""
     if not isinstance(projects, dict):
         return
     for proj_path, proj in projects.items():
@@ -45,7 +68,7 @@ def _merge_project_servers(merged: dict, projects) -> None:
             if name not in merged:
                 merged[name] = spec
             elif merged[name] != spec:
-                merged[f"{name} ({Path(str(proj_path)).name or proj_path})"] = spec
+                merged[f"{name} ({_project_tag(proj_path)})"] = spec
 
 
 def _load_mcp_servers(path: Path) -> dict:
