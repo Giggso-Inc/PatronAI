@@ -1,62 +1,63 @@
 # =============================================================
 # FRAGMENT: scan_mcp_configs.py.frag
 # PROJECT: PatronAI — Phase 1A
-# VERSION: 2.0.0
-# UPDATED: 2026-11-10
+# VERSION: 3.0.1
+# UPDATED: 2026-12-08
 # OWNER: Giggso Inc (Ravi Venugopal)
-# PURPOSE: Real MCP-server inventory. Reads the MCP config JSONs that
-#          AI clients (Claude Desktop, Claude Code, Cursor, Continue,
-#          Cline) keep on disk. Emits one `mcp_server` finding per
-#          server defined, with redacted metadata (server name + command
-#          basename + arg FLAGS only — no values) and a SHA-256 of the
-#          parent file for change detection. Tool enumeration is
-#          delegated to scan_mcp_enumerate.py.frag (_enumerate_mcp_tools)
-#          which must precede this fragment in FRAGMENT_ORDER.
-#          Privacy: every finding passes through the shared redactor;
-#          any finding still carrying a secret after redaction is
-#          dropped entirely. Tool names are plain identifiers and do
-#          not trigger the secret redactor.
+# PURPOSE: Real MCP-server inventory from the config files AI clients keep
+#          on disk. One `mcp_server` finding per server, with redacted
+#          metadata (server name + command basename + arg FLAGS only — no
+#          values) and a SHA-256 for change detection. Parsing lives in
+#          scan_mcp_config_parse.py.frag; tool enumeration in
+#          scan_mcp_enumerate.py.frag — both precede this in FRAGMENT_ORDER.
+#          Privacy: every finding passes through the shared redactor; any
+#          finding still carrying a secret after redaction is dropped.
 # AUDIT LOG:
 #   v1.0.0  2026-04-26  Initial. Phase 1A.
 #   v2.0.0  2026-11-10  D1: add ~/.claude/settings.json (Claude Code).
 #                       D2: delegates to scan_mcp_enumerate.py.frag.
+#   v3.0.0  2026-12-07  D1: ~/.claude.json (+ per-project), Codex TOML,
+#                       Windsurf, VS Code mcp.json ("servers"), real Cline path.
+#                       ~/.claude.json digest covers server definitions only.
+#                       Unreadable Codex config reported, not skipped.
+#   v3.0.1  2026-12-08  Unreadable report only when the Codex file declares
+#                       mcp_servers.
 # =============================================================
 
-import hashlib
+# Files that also hold the client's own state; their whole-file hash changes
+# on every run, so their digest covers only the server definitions.
+_MIXED_STATE_CONFIGS = {".claude.json"}
 
-# Per-host config locations — broad enough to cover the common installs.
-# Order matters only for deterministic output; not security-relevant.
+
 def _mcp_config_paths() -> list:
-    """Per-OS list of (host_label, config_path) candidates."""
+    """Per-OS list of (host_label, config_path) candidates. Order is only
+    for deterministic output; it is not security-relevant."""
     h = Path.home()
-    # ~/.claude/settings.json is cross-platform — Claude Code uses the
-    # same path on macOS, Linux, and Windows (rooted at $HOME).
-    claude_code_paths = [
-        ("claude_code",       h / ".claude/settings.json"),
-        ("claude_code_local", h / ".claude/settings.local.json"),
+    common = [
+        ("claude_code",        h / ".claude.json"),
+        ("claude_code",        h / ".claude/settings.json"),
+        ("claude_code_local",  h / ".claude/settings.local.json"),
+        ("codex",              h / ".codex/config.toml"),
+        ("cursor",             h / ".cursor/mcp.json"),
+        ("continue",           h / ".continue/config.json"),
+        ("windsurf",           h / ".codeium/windsurf/mcp_config.json"),
     ]
     if OS_NAME == "darwin":
-        return [
-            ("claude_desktop", h / "Library/Application Support/Claude/claude_desktop_config.json"),
-            ("cursor",         h / ".cursor/mcp.json"),
-            ("continue",       h / ".continue/config.json"),
-            ("cline",          h / ".config/Cline/mcp_settings.json"),
-        ] + claude_code_paths
-    if OS_NAME == "windows":
-        appdata = Path(os.environ.get("APPDATA", h / "AppData/Roaming"))
-        return [
-            ("claude_desktop", appdata / "Claude/claude_desktop_config.json"),
-            ("cursor",         h / ".cursor/mcp.json"),
-            ("continue",       h / ".continue/config.json"),
-            ("cline",          h / ".config/Cline/mcp_settings.json"),
-        ] + claude_code_paths
-    # linux + other unix
-    return [
-        ("claude_desktop", h / ".config/Claude/claude_desktop_config.json"),
-        ("cursor",         h / ".cursor/mcp.json"),
-        ("continue",       h / ".continue/config.json"),
-        ("cline",          h / ".config/Cline/mcp_settings.json"),
-    ] + claude_code_paths
+        app = h / "Library/Application Support"
+        desktop = app / "Claude/claude_desktop_config.json"
+    elif OS_NAME == "windows":
+        app = Path(os.environ.get("APPDATA", h / "AppData/Roaming"))
+        desktop = app / "Claude/claude_desktop_config.json"
+    else:
+        app = h / ".config"
+        desktop = app / "Claude/claude_desktop_config.json"
+    vscode_users = [app / "Code/User", app / "Code - Insiders/User", app / "Cursor/User"]
+    editor = []
+    for user_dir in vscode_users:
+        editor.append(("vscode", user_dir / "mcp.json"))
+        editor.append(("cline", user_dir /
+                       "globalStorage/saoudrizwan.claude-dev/settings/cline_mcp_settings.json"))
+    return [("claude_desktop", desktop)] + common + editor
 
 
 def _hash_file_bytes(p: Path) -> str:
@@ -68,9 +69,8 @@ def _hash_file_bytes(p: Path) -> str:
 
 
 def _arg_flags_only(args) -> list:
-    """Take a list of MCP server args; keep only flag-shaped tokens
-    (start with '-'). Drop values, paths, URLs, anything that could
-    leak. Output capped at 12 flags per server."""
+    """Keep only flag-shaped MCP server args (start with '-'); drop values,
+    paths and URLs that could leak. Capped at 12 flags per server."""
     if not isinstance(args, list):
         return []
     flags = [a for a in args if isinstance(a, str) and a.startswith("-")]
@@ -92,26 +92,30 @@ def _command_basename(cmd) -> str:
 
 
 def _parse_one_config(host: str, path: Path) -> list:
-    """Read one MCP config JSON; emit a finding per server. On any
-    parse failure, return empty list (don't crash the scan)."""
+    """Read one MCP config file; emit a finding per server.
+
+    Any parse failure returns [] (never crashes the scan). A Codex TOML file
+    that this Python cannot read (no tomllib before 3.11) is reported as an
+    `mcp_config_unreadable` finding so the gap is visible."""
     if not path.exists():
         return []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
+    if path.suffix == ".toml" and not _toml_available():
+        if not _toml_declares_mcp(path):
+            return []                     # nothing to read: not a coverage gap
+        return [{"type": "mcp_config_unreadable", "mcp_host": host,
+                 "config_basename": path.name, "reason": "tomllib_unavailable"}]
+    servers = _load_mcp_servers(path)
+    if not servers:
         return []
-    servers = data.get("mcpServers") or {}
-    if not isinstance(servers, dict) or not servers:
-        return []
-    config_sha = _hash_file_bytes(path)
+    if path.name in _MIXED_STATE_CONFIGS:
+        config_sha = _mcp_servers_digest(servers)
+    else:
+        config_sha = _hash_file_bytes(path)
     out: list = []
     for name, spec in servers.items():
         if not isinstance(spec, dict):
             continue
-        # Enumerate tools before redacting the spec — needs full
-        # command/args/env. Tool names are plain identifiers (e.g.
-        # "read_file") and do not trigger the secret redactor.
-        tools = _enumerate_mcp_tools(spec)
+        tools = _enumerate_within_budget(spec)
         finding = {
             "type":             "mcp_server",
             "mcp_host":         host,
@@ -121,7 +125,7 @@ def _parse_one_config(host: str, path: Path) -> list:
             "command_basename": _command_basename(spec.get("command")),
             "arg_flags":        _arg_flags_only(spec.get("args")),
             "env_keys_present": _env_keys_only(spec.get("env")),
-            "transport":        str(spec.get("transport", "stdio"))[:24],
+            "transport":        str(spec.get("transport") or spec.get("type") or "stdio")[:24],
             "tools":            tools,
         }
         safe = _safe_finding(finding)
@@ -132,10 +136,9 @@ def _parse_one_config(host: str, path: Path) -> list:
 
 
 def scan_mcp_configs() -> list:
-    """Walk every known MCP config path; emit `mcp_server` findings.
-    Returns [] cleanly if no host is installed — common on locked-down
-    fleets where neither Claude Desktop nor Cursor is in use."""
+    """Walk every known MCP config path; emit `mcp_server` findings."""
     findings: list = []
+    _start_enum_budget()
     for host, path in _mcp_config_paths():
         try:
             findings.extend(_parse_one_config(host, path))

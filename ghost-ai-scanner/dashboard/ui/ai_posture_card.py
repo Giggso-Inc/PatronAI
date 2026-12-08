@@ -36,6 +36,8 @@ _CATEGORY_LABEL = {
     "agent_scheduled":      "Scheduled agents (cron / launchd)",
     "tool_registration":    "@tool decorators in code",
     "vector_db":            "Local vector DBs",
+    "browser_unreadable":    "Browser history not readable",
+    "mcp_config_unreadable": "MCP config not readable",
 }
 
 
