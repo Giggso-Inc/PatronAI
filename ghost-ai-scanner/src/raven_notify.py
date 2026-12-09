@@ -31,7 +31,9 @@
 # =============================================================
 
 import json
+import logging
 import os
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -40,6 +42,11 @@ from jose import jwt
 
 _ALGORITHM = "HS256"
 _TIMEOUT_SECONDS = 5
+# Raven reconciles by calling back into this service before it answers, so the
+# governance-changed call gets a longer window than the one-shot approval notice.
+_GOVERNANCE_TIMEOUT_SECONDS = 20
+
+_log = logging.getLogger("marauder-scan.raven_notify")
 
 
 def notify_raven_mcp_approved(*, external_ref: str, mcp_name: str, resolved_by: str) -> dict:
@@ -97,3 +104,60 @@ def notify_raven_mcp_approved(*, external_ref: str, mcp_name: str, resolved_by: 
         return {"ok": False, "error": f"Raven returned HTTP {exc.code}: {exc.reason}"}
     except Exception as exc:
         return {"ok": False, "error": f"Could not reach Raven: {exc}"}
+
+
+def notify_raven_governance_changed(*, changed_by: str) -> dict:
+    """Tell raven that Security Controls' allowed providers just changed.
+
+    Raven's Retina enforcement keeps its own copy of the allow-list and only
+    refreshes it when something triggers a sync. This is that trigger: raven
+    pulls patron's current approved set for every org `changed_by` administers
+    (raven resolves the orgs itself; nothing org-specific is sent).
+
+    Call it AFTER the change has committed: raven reads patron's list back
+    over HTTP when it receives this.
+
+    Returns {"ok": True} or {"ok": False, "error": str}. Never raises.
+    """
+    base_url = os.environ.get("RAVEN_HUB_BASE_URL", "").rstrip("/")
+    secret = os.environ.get("RAVEN_JWT_SECRET", "")
+    if not base_url or not secret:
+        return {"ok": False,
+                "error": "Raven callback is not configured (RAVEN_HUB_BASE_URL / RAVEN_JWT_SECRET)."}
+    if not changed_by:
+        return {"ok": False, "error": "changed_by is required"}
+
+    now = int(time.time())
+    identity_token = jwt.encode(
+        {"email": changed_by, "iat": now, "exp": now + 60}, secret, algorithm=_ALGORITHM,
+    )
+    req = urllib.request.Request(
+        f"{base_url}/api/v1/patron-callbacks/governance-changed",
+        data=b"{}",
+        method="POST",
+        headers={"Content-Type": "application/json", "X-Patron-Identity": identity_token},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=_GOVERNANCE_TIMEOUT_SECONDS) as resp:
+            if resp.status >= 300:
+                _log.warning("governance-changed notify: raven returned HTTP %s", resp.status)
+                return {"ok": False, "error": f"Raven returned HTTP {resp.status}"}
+        return {"ok": True}
+    except urllib.error.HTTPError as exc:
+        _log.warning("governance-changed notify: raven returned HTTP %s", exc.code)
+        return {"ok": False, "error": f"Raven returned HTTP {exc.code}: {exc.reason}"}
+    except Exception as exc:
+        _log.warning("governance-changed notify: could not reach raven: %s", exc)
+        return {"ok": False, "error": f"Could not reach Raven: {exc}"}
+
+
+def notify_raven_governance_changed_async(*, changed_by: str) -> None:
+    """Fire-and-forget `notify_raven_governance_changed` on a daemon thread, so
+    the admin's own request (or dashboard click) never waits on raven. Safe to
+    call after every committed allow-list change; a raven outage only logs."""
+    threading.Thread(
+        target=notify_raven_governance_changed,
+        kwargs={"changed_by": changed_by},
+        name="raven-governance-changed",
+        daemon=True,
+    ).start()
