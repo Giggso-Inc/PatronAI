@@ -51,7 +51,7 @@ def _run_mcp_scan(home: Path) -> list:
     try:
         for frag in ("scan_redactor.py.frag",
                      "scan_mcp_enumerate.py.frag",
-                     "scan_mcp_configs.py.frag"):
+                     "scan_mcp_config_parse.py.frag", "scan_mcp_configs.py.frag"):
             exec(compile((FRAGS / frag).read_text(), frag, "exec"), ns)
         return ns["scan_mcp_configs"]()
     finally:

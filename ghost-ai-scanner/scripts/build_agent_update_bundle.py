@@ -25,13 +25,25 @@ import io
 import json
 import logging
 import os
+import re
 import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
 from typing import Optional
 
+from scan_fragment_loader import load_scan_fragments
+
 log = logging.getLogger("marauder-scan.build_agent_update_bundle")
+
+# scan.ps1 / scan.sh are templates: their scan body is the {{INLINE_SCAN_PYTHON}}
+# placeholder that render_agent_package.py fills for fresh installs. The update
+# bundle used to zip them raw, so every self-updated device ran the literal
+# placeholder (NameError on each scan, no scans ever sent). Fill them here too,
+# and refuse to build if any {{...}} placeholder survives in any shipped file.
+_SCAN_PLACEHOLDER = "{{INLINE_SCAN_PYTHON}}"
+_RENDERED_SCAN_FILES = {"scan.ps1", "scan.sh"}
+_UNRESOLVED_RE = re.compile(r"\{\{\s*[A-Z0-9_]+\s*\}\}")
 
 TEMPLATE_DIR = Path(__file__).parent.parent / "agent" / "install"
 AGENT_VERSION_FILE = Path(__file__).parent.parent / "agent" / "AGENT_VERSION"
@@ -53,10 +65,27 @@ def _build_zip(filenames: list[str]) -> bytes:
     if missing:
         raise FileNotFoundError(f"Cannot build update bundle - missing source file(s): {missing}")
 
+    inline_scan_python = ""
+    if _RENDERED_SCAN_FILES.intersection(filenames):
+        inline_scan_python = load_scan_fragments(TEMPLATE_DIR)
+        if not inline_scan_python.strip():
+            raise ValueError("Cannot build update bundle - scan fragments rendered empty")
+
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for name in filenames:
-            zf.write(TEMPLATE_DIR / name, arcname=name)
+            raw = (TEMPLATE_DIR / name).read_bytes()
+            if name in _RENDERED_SCAN_FILES:
+                text = raw.decode("utf-8")
+                if _SCAN_PLACEHOLDER not in text:
+                    raise ValueError(f"Cannot build update bundle - {name} has no {_SCAN_PLACEHOLDER}")
+                raw = text.replace(_SCAN_PLACEHOLDER, inline_scan_python).encode("utf-8")
+            leftover = _UNRESOLVED_RE.search(raw.decode("utf-8", errors="replace"))
+            if leftover:
+                log.error("update bundle: unresolved placeholder %s in %s", leftover.group(0), name)
+                raise ValueError(
+                    f"Cannot build update bundle - unresolved placeholder {leftover.group(0)} in {name}")
+            zf.writestr(name, raw)
     return buf.getvalue()
 
 

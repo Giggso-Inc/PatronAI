@@ -329,3 +329,82 @@ def test_resolve_raven_flag_returns_404_for_unmatched_flag(monkeypatch):
     with pytest.raises(HTTPException) as exc:
         resolve_raven_flag_endpoint("flag-1", body, email="admin@giggso.com")
     assert exc.value.status_code == 404
+
+
+# ── Security Controls changes notify Raven (refresh its allow-list) ─────────
+
+def _capture_notify(monkeypatch):
+    import raven_notify
+    calls = []
+    monkeypatch.setattr(raven_notify, "notify_raven_governance_changed_async",
+                        lambda *, changed_by: calls.append(changed_by))
+    return calls
+
+
+def _writer_env(monkeypatch):
+    _stub_identity(monkeypatch, _FakeActor(is_org_admin=True), "org-1")
+    _stub_get_session(monkeypatch, None)
+    import db.governance_crud as crud
+    return crud
+
+
+def test_approve_notifies_raven_after_commit(monkeypatch):
+    crud = _writer_env(monkeypatch)
+    calls = _capture_notify(monkeypatch)
+
+    class _Row:
+        id = "row-9"
+    monkeypatch.setattr(crud, "add_approved", lambda *a, **kw: _Row())
+
+    out = approve_provider(ApproveRequest(scope="org", provider_pattern="perplexity.ai"),
+                           email="admin@acme.com")
+    assert out.ok and calls == ["admin@acme.com"]
+
+
+def test_approve_denied_does_not_notify(monkeypatch):
+    crud = _writer_env(monkeypatch)
+    calls = _capture_notify(monkeypatch)
+
+    def _deny(*a, **kw):
+        raise crud.PolicyAuthzError("org admin required")
+    monkeypatch.setattr(crud, "add_approved", _deny)
+
+    with pytest.raises(HTTPException):
+        approve_provider(ApproveRequest(scope="org", provider_pattern="x.com"), email="dev@acme.com")
+    assert calls == []
+
+
+def test_move_to_allowed_and_blocked_notify(monkeypatch):
+    from routers.ravenhub_governance_writes_lists import (
+        MoveToAllowedRequest, MoveToBlockedRequest,
+        move_to_allowed_provider, move_to_blocked_provider,
+    )
+    crud = _writer_env(monkeypatch)
+    calls = _capture_notify(monkeypatch)
+    monkeypatch.setattr(crud, "move_to_allowed", lambda *a, **kw: None)
+    monkeypatch.setattr(crud, "move_to_blocked", lambda *a, **kw: None)
+
+    move_to_allowed_provider(MoveToAllowedRequest(block_row_id="b1"), email="admin@acme.com")
+    move_to_blocked_provider(MoveToBlockedRequest(approve_row_id="a1"), email="admin@acme.com")
+    assert calls == ["admin@acme.com", "admin@acme.com"]
+
+
+def test_remove_notifies_only_for_the_approved_list(monkeypatch):
+    crud = _writer_env(monkeypatch)
+    calls = _capture_notify(monkeypatch)
+    monkeypatch.setattr(crud, "remove_entry", lambda *a, **kw: True)
+
+    remove_provider_entry(RemoveRequest(model="blocked", row_id="r1"), email="admin@acme.com")
+    assert calls == []                                   # blocked list: allowed set unchanged
+    remove_provider_entry(RemoveRequest(model="approved", row_id="r2"), email="admin@acme.com")
+    assert calls == ["admin@acme.com"]
+
+
+def test_remove_not_found_does_not_notify(monkeypatch):
+    crud = _writer_env(monkeypatch)
+    calls = _capture_notify(monkeypatch)
+    monkeypatch.setattr(crud, "remove_entry", lambda *a, **kw: False)
+
+    with pytest.raises(HTTPException) as exc:
+        remove_provider_entry(RemoveRequest(model="approved", row_id="gone"), email="admin@acme.com")
+    assert exc.value.status_code == 404 and calls == []

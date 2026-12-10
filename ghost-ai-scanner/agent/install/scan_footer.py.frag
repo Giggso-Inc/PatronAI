@@ -84,6 +84,8 @@ _payload = {
         "packages":              _count("package"),
         "processes":             _count("process"),
         "browser_hits":          _count("browser"),
+        "browser_unreadable":    _count("browser_unreadable"),
+        "mcp_config_unreadable": _count("mcp_config_unreadable"),
         "ide_plugins":           _count("ide_plugin"),
         "container_images":      _count("container_image"),
         "container_log_signals": _count("container_log_signal"),

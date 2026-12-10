@@ -58,6 +58,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "..", "sr
 from scoring.provider_views import all_providers, newly_found     # noqa: E402
 from scoring.provider_family import is_family, provider_family    # noqa: E402
 from . import provider_lists_io as _io                            # noqa: E402
+from raven_notify import notify_raven_governance_changed_async    # noqa: E402
 
 _TAG = {
     "org_deny": "🔴 Org deny", "project_deny": "🔴 Project deny",
@@ -413,7 +414,7 @@ def _newly_found(s, actor, org_id, scope, project_id, user_id, nf) -> None:
                 c1, c2, c3 = st.columns([4, 1, 1])
                 c1.markdown(f"**Family** `{glob}` — {len(members)} instances")
                 if c2.button("Allow all", key=f"fa::{scope}::{glob}"):
-                    try: _allow(glob); _flash_and_rerun(f"Allowed family `{glob}` at {scope} scope.")
+                    try: _allow(glob); notify_raven_governance_changed_async(changed_by=actor.email); _flash_and_rerun(f"Allowed family `{glob}` at {scope} scope.")
                     except Exception as e: st.error(str(e))
                 if c3.button("Deny all", key=f"fd::{scope}::{glob}"):
                     try: _block(glob); _flash_and_rerun(f"Blocked family `{glob}` at {scope} scope.")
@@ -427,6 +428,7 @@ def _newly_found(s, actor, org_id, scope, project_id, user_id, nf) -> None:
                 if sel:
                     try:
                         for pv in sel: _allow(pv)
+                        notify_raven_governance_changed_async(changed_by=actor.email)
                         _flash_and_rerun(f"Allowed {len(sel)} provider(s) at {scope} scope.")
                     except Exception as e: st.error(str(e))
             if c2.button("Block selected", key=f"bs::{scope}::{cat}"):
@@ -548,6 +550,7 @@ def _list_block(s, actor, org_id, scope, project_id, user_id, word, model, attr)
                     else:
                         move_to_allowed(s, actor=actor, org_id=org_id,
                                         block_row_id=id_by_label[lbl])
+                notify_raven_governance_changed_async(changed_by=actor.email)
                 dest = "blocked" if is_allow else "allowed"
                 _flash_and_rerun(f"Moved {len(picked)} entry(s) to {dest}.")
             except Exception as e:
@@ -557,6 +560,8 @@ def _list_block(s, actor, org_id, scope, project_id, user_id, word, model, attr)
             try:
                 for lbl in picked:
                     remove_entry(s, actor=actor, model=model, row_id=id_by_label[lbl])
+                if is_allow:
+                    notify_raven_governance_changed_async(changed_by=actor.email)
                 _flash_and_rerun(f"Removed {len(picked)} entry(s) from {scope} {word}.")
             except Exception as e:
                 st.error(str(e))
