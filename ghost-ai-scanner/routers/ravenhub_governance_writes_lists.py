@@ -38,6 +38,12 @@ from routers._raven_identity import verify_ravenhub_identity
 router = APIRouter(dependencies=[Depends(verify_ravenhub_identity)])
 
 
+def _notify_governance_changed(email: str) -> None:
+    """Best-effort: tell <person@7> the allowed-provider set changed (call after commit)."""
+    from raven_notify import notify_raven_governance_changed_async
+    notify_raven_governance_changed_async(changed_by=email)
+
+
 def _date(s: Optional[str]):
     return _dt.date.fromisoformat(s) if s else None
 
@@ -100,6 +106,8 @@ def approve_provider(body: ApproveRequest, email: str = Depends(verify_ravenhub_
             )
         except PolicyAuthzError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
+    # add_approved has committed: refresh Raven's Retina allow-list now.
+    _notify_governance_changed(email)
     return ActionResponse(ok=True, row_id=str(row.id), message=f"Approved `{body.provider_pattern}` at {body.scope} scope.")
 
 
@@ -135,6 +143,7 @@ def move_to_allowed_provider(body: MoveToAllowedRequest, email: str = Depends(ve
             )
         except PolicyAuthzError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
+    _notify_governance_changed(email)
     return ActionResponse(ok=True, message="Moved to allowed.")
 
 
@@ -148,6 +157,7 @@ def move_to_blocked_provider(body: MoveToBlockedRequest, email: str = Depends(ve
             move_to_blocked(s, actor=actor, org_id=org_id, approve_row_id=body.approve_row_id, severity=body.severity)
         except PolicyAuthzError as exc:
             raise HTTPException(status_code=403, detail=str(exc))
+    _notify_governance_changed(email)
     return ActionResponse(ok=True, message="Moved to blocked.")
 
 
@@ -167,6 +177,8 @@ def remove_provider_entry(body: RemoveRequest, email: str = Depends(verify_raven
             raise HTTPException(status_code=403, detail=str(exc))
     if not found:
         raise HTTPException(status_code=404, detail="Entry not found")
+    if body.model == "approved":
+        _notify_governance_changed(email)
     return ActionResponse(ok=True, message="Removed.")
 
 

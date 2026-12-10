@@ -65,6 +65,9 @@ _FINDING_SEVERITY = {
     "agent_scheduled":      "HIGH",      # cron / launchd-triggered AI agent
     "tool_registration":    "MEDIUM",    # @tool decorators in code (capability)
     "vector_db":            "MEDIUM",    # local RAG store; data exposure risk
+    # Coverage gaps — the agent could not read a source (no AI use implied)
+    "browser_unreadable":    "LOW",      # history DB blocked (e.g. no Full Disk Access)
+    "mcp_config_unreadable": "LOW",      # MCP config this Python cannot parse
 }
 
 
@@ -100,6 +103,10 @@ def _provider_for(finding: dict) -> str:
         return f"sched:{finding.get('trigger','')}:{(finding.get('command_safe','') or finding.get('plist_name',''))[:40]}"
     if ftype == "tool_registration":
         return f"tools:{finding.get('repo_name','')}"
+    if ftype == "browser_unreadable":
+        return f"unreadable:{finding.get('browser','browser')}"
+    if ftype == "mcp_config_unreadable":
+        return f"unreadable:{finding.get('config_basename','config')}"
     if ftype == "vector_db":
         return f"vdb:{finding.get('kind','')}:{finding.get('name','')}"
     return ftype or "unknown"
@@ -108,7 +115,8 @@ def _provider_for(finding: dict) -> str:
 def _name_field(f: dict) -> str:
     """Distinctive identifier for non-browser findings → goes into process_name."""
     return (f.get("name") or f.get("plugin_id") or f.get("image")
-            or f.get("signal") or (f.get("command_hint", "") or "")[:140])
+            or f.get("signal") or f.get("browser") or f.get("config_basename")
+            or (f.get("command_hint", "") or "")[:140])
 
 
 # Phase 1A field-copy logic split into agent_explode_fields.py to keep

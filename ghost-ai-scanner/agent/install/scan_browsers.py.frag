@@ -1,7 +1,7 @@
 # =============================================================
 # FRAGMENT: scan_browsers.py.frag
-# VERSION: 1.1.0
-# UPDATED: 2026-11-10
+# VERSION: 1.2.1
+# UPDATED: 2026-12-08
 # OWNER: Giggso Inc (Ravi Venugopal)
 # PURPOSE: Multi-browser × multi-OS history scan.
 #          macOS: Safari, Chrome, Firefox, Edge, Brave, Arc, Opera, Vivaldi.
@@ -23,6 +23,8 @@
 #                       Safari Core Data epoch (-978307200 s offset). Both
 #                       bugs caused D6 to be incorrect: Chrome returned ALL
 #                       history; Safari returned zero results.
+#   v1.2.0  2026-12-07  Read every profile; report unreadable history (Safari FDA).
+#   v1.2.1  2026-12-08  A history file locked by a running browser is not unreadable.
 # =============================================================
 
 _UNAUTH_DOMAIN_RE = re.compile(
@@ -57,15 +59,8 @@ def _scan_sqlite(db_path: Path, query: str) -> list:
 def _browser_paths() -> dict:
     """OS-aware map of browser → (history_db, query). Covers macOS / Linux / Windows."""
     h = Path.home()
-    # Chrome/Edge/Brave/Arc/Opera/Vivaldi store last_visit_time in WebKit epoch
-    # (microseconds since 1601-01-01). Add 11,644,473,600 s to convert the
-    # Unix-epoch threshold to WebKit epoch before multiplying to microseconds.
     chrome_q = "SELECT url FROM urls WHERE last_visit_time > (strftime('%s','now')-604800+11644473600)*1000000"
-    # Safari stores visit_time in Core Data epoch (seconds since 2001-01-01).
-    # Subtract 978,307,200 s (gap from Unix to Core Data epoch) from the
-    # Unix-epoch threshold to arrive at a Core Data epoch threshold.
     safari_q = "SELECT url FROM history_visits v JOIN history_items i ON v.history_item=i.id WHERE v.visit_time > (strftime('%s','now')-978307200-604800)"
-    # Firefox stores last_visit_date in microseconds since Unix epoch — correct.
     ff_q     = "SELECT url FROM moz_places WHERE last_visit_date > (strftime('%s','now')-604800)*1000000"
 
     def _ff_first(root: Path) -> Path:
@@ -102,22 +97,54 @@ def _browser_paths() -> dict:
     }
 
 
+def _all_profiles(browser: str, db) -> list:
+    """Every profile DB for a browser: Chromium Default + "Profile N" beside it,
+    every Firefox */places.sqlite. Falls back to the configured path."""
+    if not db:
+        return []
+    db = Path(db)
+    try:
+        if browser == "firefox":
+            return sorted(db.parent.parent.glob("*/places.sqlite")) or [db]
+        if db.name == "History" and db.parent.name == "Default" and db.parent.parent.exists():
+            found = [p / "History" for p in sorted(db.parent.parent.iterdir())
+                     if p.is_dir() and (p.name == "Default" or p.name.startswith("Profile "))
+                     and (p / "History").exists()]
+            return found or [db]
+    except Exception:
+        pass
+    return [db]
+
+
 def scan_browsers() -> list:
-    """Walk each available browser DB, count unauthorised domain hits."""
+    """Walk every browser profile's history DB, count unauthorised domain hits."""
     domain_hits: dict = {}
-    for browser, (db, query) in _browser_paths().items():
-        if not db or not Path(db).exists():
-            continue
-        for url in _scan_sqlite(Path(db), query):
-            m = _UNAUTH_DOMAIN_RE.search(url)
-            if not m:
+    unreadable: set = set()
+    for browser, (cfg_db, query) in _browser_paths().items():
+        for db in _all_profiles(browser, cfg_db):
+            if not Path(db).exists():
                 continue
-            domain = m.group(0).lower()
-            if _is_authorized(domain):
+            try:
+                with open(db, "rb"):
+                    pass
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) != 32:   # 32 = browser has it open
+                    unreadable.add(browser)
                 continue
-            key = (browser, domain)
-            domain_hits[key] = domain_hits.get(key, 0) + 1
-    return [
+            except Exception:
+                continue
+            for url in _scan_sqlite(Path(db), query):
+                m = _UNAUTH_DOMAIN_RE.search(url)
+                if not m:
+                    continue
+                domain = m.group(0).lower()
+                if _is_authorized(domain):
+                    continue
+                key = (browser, domain)
+                domain_hits[key] = domain_hits.get(key, 0) + 1
+    findings = [
         {"type": "browser", "browser": b, "domain": d, "visits": c}
         for (b, d), c in domain_hits.items()
     ]
+    findings += [{"type": "browser_unreadable", "browser": b} for b in sorted(unreadable)]
+    return findings

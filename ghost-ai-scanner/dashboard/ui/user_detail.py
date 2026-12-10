@@ -66,6 +66,8 @@ _CATEGORY_LABEL = {
     "shell_history": "Shell History", "tool_registration": "Tool Registration",
     "agent_workflow": "Agent Workflow", "agent_scheduled": "Scheduled Agent",
     "container_image": "Container Image", "container_log_signal": "Container Log",
+    "browser_unreadable": "Browser History Unreadable",
+    "mcp_config_unreadable": "MCP Config Unreadable",
     "unknown": "Unknown",
 }
 
