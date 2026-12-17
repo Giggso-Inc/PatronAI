@@ -46,10 +46,20 @@ def validate_env() -> bool:
     try:
         from store.object_store import load_persisted_storage_config, default_bucket
         load_persisted_storage_config()
-        global BUCKET
+        global BUCKET, REGION
         if default_bucket():
             BUCKET = default_bucket()
             os.environ.setdefault("MARAUDER_SCAN_BUCKET", BUCKET)
+        # load_persisted_storage_config() -> _apply_storage_dict() force-sets
+        # AWS_REGION to the bucket's REAL region once storage is configured
+        # (see that function's own comment: the ambient instance region has
+        # nothing to do with which region the configured bucket lives in).
+        # REGION above was only ever captured once, at import time, from
+        # whatever AWS_REGION held before storage was configured -- refresh
+        # it here too, alongside BUCKET, so build_store(), seed_config_files()
+        # and load_settings()'s own defaults all see the bucket's real region
+        # instead of the stale import-time value.
+        REGION = os.environ.get("AWS_REGION", REGION)
     except Exception as exc:
         log.debug("storage config load skipped: %s", exc)
     if not BUCKET:
@@ -166,15 +176,18 @@ def seed_config_files(store) -> None:
     # `or store.bucket` fallback at every read site, but cloud.region has no
     # such fallback, so a customer whose bucket isn't in us-east-1 gets a
     # silently wrong region baked in from their very first boot. Patch both
-    # with this deployment's real, already-resolved BUCKET/REGION/
+    # with this deployment's real, already-resolved bucket/REGION/
     # CLOUD_PROVIDER before writing, instead of uploading the raw template.
+    # Use the local `bucket` (== default_bucket() or BUCKET, resolved above)
+    # rather than the bare global BUCKET, so the seeded file can never name a
+    # different bucket than the one it's actually being written into.
     settings_local = _LOCAL_CONFIG / "settings.json"
     if settings_local.exists() and not _exists("config/settings.json"):
         try:
             import json
             with open(settings_local, "r", encoding="utf-8") as f:
                 default_settings = json.load(f)
-            default_settings.setdefault("storage", {})["ocsf_bucket"] = BUCKET
+            default_settings.setdefault("storage", {})["ocsf_bucket"] = bucket
             cloud_cfg = default_settings.setdefault("cloud", {})
             cloud_cfg["region"]   = REGION
             cloud_cfg["provider"] = CLOUD_PROVIDER
@@ -185,7 +198,7 @@ def seed_config_files(store) -> None:
             )
             log.info(
                 "Seeded config/settings.json (first deploy) — "
-                f"ocsf_bucket={BUCKET} region={REGION}"
+                f"ocsf_bucket={bucket} region={REGION}"
             )
         except Exception as e:
             log.error(f"Failed to seed settings.json: {e}")
