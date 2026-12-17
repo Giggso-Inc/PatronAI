@@ -157,12 +157,36 @@ def seed_config_files(store) -> None:
             _push(local, s3_key)
 
     # settings.json — seed only if absent (customer configures via UI)
+    #
+    # The bundled template ships with storage.ocsf_bucket="" and
+    # cloud.region="us-east-1" as literal placeholders -- copying it
+    # byte-for-byte onto a brand-new customer's bucket permanently bakes
+    # those placeholders into the one config file every scan cycle (and the
+    # Streamlit UI) reads from. ocsf_bucket="" happens to be masked by an
+    # `or store.bucket` fallback at every read site, but cloud.region has no
+    # such fallback, so a customer whose bucket isn't in us-east-1 gets a
+    # silently wrong region baked in from their very first boot. Patch both
+    # with this deployment's real, already-resolved BUCKET/REGION/
+    # CLOUD_PROVIDER before writing, instead of uploading the raw template.
     settings_local = _LOCAL_CONFIG / "settings.json"
     if settings_local.exists() and not _exists("config/settings.json"):
         try:
-            s3.upload_file(str(settings_local), bucket, "config/settings.json",
-                           ExtraArgs={"ContentType": "application/json"})
-            log.info("Seeded config/settings.json (first deploy)")
+            import json
+            with open(settings_local, "r", encoding="utf-8") as f:
+                default_settings = json.load(f)
+            default_settings.setdefault("storage", {})["ocsf_bucket"] = BUCKET
+            cloud_cfg = default_settings.setdefault("cloud", {})
+            cloud_cfg["region"]   = REGION
+            cloud_cfg["provider"] = CLOUD_PROVIDER
+            s3.put_object(
+                Bucket=bucket, Key="config/settings.json",
+                Body=json.dumps(default_settings, indent=2).encode("utf-8"),
+                ContentType="application/json",
+            )
+            log.info(
+                "Seeded config/settings.json (first deploy) — "
+                f"ocsf_bucket={BUCKET} region={REGION}"
+            )
         except Exception as e:
             log.error(f"Failed to seed settings.json: {e}")
 
