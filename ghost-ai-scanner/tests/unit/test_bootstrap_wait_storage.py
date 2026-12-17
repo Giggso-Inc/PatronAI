@@ -88,3 +88,94 @@ def test_seed_config_files_skips_without_bucket(monkeypatch, osm, caplog):
     with caplog.at_level(logging.WARNING):
         boot.seed_config_files(store=None)
     assert any("seed_config_files skipped" in r.message for r in caplog.records)
+
+
+def test_validate_env_refreshes_region_from_persisted_storage(monkeypatch, osm):
+    """Regression test for review finding H1 on PR #106.
+
+    REGION is captured once at import time from the ambient AWS_REGION,
+    which on EC2 reflects the INSTANCE's region, not the configured
+    bucket's region -- object_store.py's own _apply_storage_dict() force-
+    sets AWS_REGION to the bucket's real region once storage is loaded, but
+    validate_env() used to only refresh the global BUCKET from that reload,
+    never REGION. Reproduces the documented real case: bucket in
+    ap-south-1, ambient instance region us-east-1.
+    """
+    _install_store_stub(monkeypatch, osm)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    boot = _load("bootstrap_wait_ut4", _BOOT_PATH)
+    assert boot.REGION == "us-east-1"  # stale import-time value, as expected
+
+    cfg = Path(os.environ["PATRON_STORAGE_CONFIG_PATH"])
+    cfg.write_text(
+        json.dumps({
+            "storage_mode": "s3",
+            "storage": {"s3_bucket": "ap-south-1-bucket", "s3_region": "ap-south-1"},
+        }),
+        encoding="utf-8",
+    )
+    assert boot.validate_env() is True
+    assert boot.REGION == "ap-south-1"
+    assert boot.BUCKET == "ap-south-1-bucket"
+
+
+def test_seed_config_files_patches_real_bucket_and_region(monkeypatch, osm):
+    """Regression test for review findings H1/M1 on PR #106.
+
+    seed_config_files() must write the ACTUAL configured bucket/region into
+    the seeded settings.json, not the template's placeholder values
+    (ocsf_bucket="", region="us-east-1"), and must name the same bucket
+    it's actually writing the object into.
+    """
+    _install_store_stub(monkeypatch, osm)
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    boot = _load("bootstrap_wait_ut5", _BOOT_PATH)
+    # _LOCAL_CONFIG is /app/config (the Docker image path) -- point it at
+    # this repo's own bundled config/ so the test doesn't depend on running
+    # inside the built image.
+    monkeypatch.setattr(boot, "_LOCAL_CONFIG", Path(__file__).resolve().parents[2] / "config")
+
+    cfg = Path(os.environ["PATRON_STORAGE_CONFIG_PATH"])
+    cfg.write_text(
+        json.dumps({
+            "storage_mode": "s3",
+            "storage": {"s3_bucket": "ap-south-1-bucket", "s3_region": "ap-south-1"},
+        }),
+        encoding="utf-8",
+    )
+    assert boot.validate_env() is True
+
+    class _FakeS3:
+        def __init__(self):
+            self.existing: set[str] = set()
+            self.put_calls: list[dict] = []
+
+        def head_object(self, Bucket, Key):
+            if Key not in self.existing:
+                raise Exception("404 not found")
+
+        def put_object(self, Bucket, Key, Body, ContentType=None):
+            self.put_calls.append({
+                "bucket": Bucket, "key": Key,
+                "body": json.loads(Body), "content_type": ContentType,
+            })
+            self.existing.add(Key)
+
+        def upload_file(self, local_path, bucket, key, ExtraArgs=None):
+            self.existing.add(key)
+
+    fake_s3 = _FakeS3()
+    osm.boto3_s3_client = lambda *a, **k: fake_s3
+    osm.default_bucket = lambda: "ap-south-1-bucket"
+
+    class _FakeStore:
+        bucket = "ap-south-1-bucket"
+
+    boot.seed_config_files(store=_FakeStore())
+
+    settings_calls = [c for c in fake_s3.put_calls if c["key"] == "config/settings.json"]
+    assert len(settings_calls) == 1
+    seeded = settings_calls[0]["body"]
+    assert seeded["storage"]["ocsf_bucket"] == "ap-south-1-bucket"
+    assert seeded["cloud"]["region"] == "ap-south-1"
+    assert settings_calls[0]["bucket"] == "ap-south-1-bucket"

@@ -318,7 +318,8 @@ else
         \"Version\":\"2012-10-17\",
         \"Statement\":[
           {\"Effect\":\"Allow\",\"Action\":[\"s3:GetObject\",\"s3:PutObject\",\"s3:ListBucket\",
-            \"s3:DeleteObject\",\"s3:GetBucketLocation\"],
+            \"s3:DeleteObject\",\"s3:GetBucketLocation\",\"s3:GetLifecycleConfiguration\",
+            \"s3:PutLifecycleConfiguration\"],
            \"Resource\":[\"arn:aws:s3:::${S3_BUCKET}\",\"arn:aws:s3:::${S3_BUCKET}/*\"]},
           {\"Effect\":\"Allow\",\"Action\":[\"sns:Publish\"],
            \"Resource\":\"arn:aws:sns:${AWS_REGION}:*:*\"},
