@@ -15,6 +15,7 @@ SCAN_PUT_URL="{{SCAN_PUT_URL}}"
 AUTHORIZED_GET_URL="{{AUTHORIZED_GET_URL}}"
 URLS_REFRESH_URL="{{URLS_REFRESH_URL}}"
 AUTHORIZED_DOMAINS="{{AUTHORIZED_DOMAINS}}"
+HUB_BASE_URL="{{HUB_BASE_URL}}"
 BUCKET="{{BUCKET}}"
 REGION="{{REGION}}"
 COMPANY="{{COMPANY}}"
@@ -136,13 +137,19 @@ echo "$SCAN_PUT_URL"       > "$AGENT_DIR/scan_url"
 echo "$AUTHORIZED_GET_URL" > "$AGENT_DIR/authorized_url"
 echo "$URLS_REFRESH_URL"   > "$AGENT_DIR/urls_refresh_url"
 echo "$AUTHORIZED_DOMAINS" > "$AGENT_DIR/authorized_domains"
+# This customer's own Hub, read by heartbeat.sh's url-refresh fallback at
+# runtime — never baked into heartbeat.sh itself, which is generic and
+# shared verbatim by every customer via the self-update bundle (see
+# heartbeat.sh's own comment on this file).
+echo "$HUB_BASE_URL"       > "$AGENT_DIR/hub_base_url"
 # agent_version — read by heartbeat.sh at runtime instead of a version
 # string frozen into heartbeat.sh itself, so apply_update.sh can bump it
 # later by rewriting just this one file.
 echo "$AGENT_VERSION"      > "$AGENT_DIR/agent_version.txt"
 chmod 600 "$AGENT_DIR/heartbeat_url" "$AGENT_DIR/scan_url" \
           "$AGENT_DIR/authorized_url" "$AGENT_DIR/urls_refresh_url" \
-          "$AGENT_DIR/authorized_domains" "$AGENT_DIR/agent_version.txt"
+          "$AGENT_DIR/authorized_domains" "$AGENT_DIR/agent_version.txt" \
+          "$AGENT_DIR/hub_base_url"
 
 # Local action log — every PUT records {ts,type,http_status,key,error}.
 # Replaces silent ` || true ` swallowing — admins / IT can SCP this back.
