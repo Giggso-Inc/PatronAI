@@ -288,6 +288,7 @@ $ScanPutUrl        = "{{SCAN_PUT_URL}}"
 $AuthorizedGetUrl  = "{{AUTHORIZED_GET_URL}}"
 $UrlsRefreshUrl    = "{{URLS_REFRESH_URL}}"
 $AuthorizedDomains = "{{AUTHORIZED_DOMAINS}}"
+$HubBaseUrl        = "{{HUB_BASE_URL}}"
 $Bucket            = "{{BUCKET}}"
 $Region            = "{{REGION}}"
 $Company           = "{{COMPANY}}"
@@ -511,6 +512,11 @@ $HeartbeatPutUrl   | Set-Content -Path (Join-Path $AgentDir "heartbeat_url.txt")
 $ScanPutUrl        | Set-Content -Path (Join-Path $AgentDir "scan_url.txt")            -Encoding UTF8
 $AuthorizedGetUrl  | Set-Content -Path (Join-Path $AgentDir "authorized_url.txt")      -Encoding UTF8
 $UrlsRefreshUrl    | Set-Content -Path (Join-Path $AgentDir "urls_refresh_url.txt")    -Encoding UTF8
+
+# This customer's own Hub, read by heartbeat.ps1's url-refresh fallback at
+# runtime — never baked into heartbeat.ps1 itself, which is generic and
+# shared verbatim by every customer via the self-update bundle.
+$HubBaseUrl        | Set-Content -Path (Join-Path $AgentDir "hub_base_url.txt")        -Encoding UTF8
 
 # agent_version.txt — read by heartbeat.ps1 at runtime instead of a version
 # string frozen into heartbeat.ps1 itself, so apply_update.ps1 can bump it
