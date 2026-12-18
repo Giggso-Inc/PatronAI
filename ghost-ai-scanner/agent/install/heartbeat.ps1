@@ -15,6 +15,11 @@ if (Test-Path $RefreshFile) {
             if ($Bundle.heartbeat_put_url)  { $Bundle.heartbeat_put_url  | Set-Content -Path $UrlFile -Encoding UTF8 }
             if ($Bundle.scan_put_url)       { $Bundle.scan_put_url       | Set-Content -Path (Join-Path $AgentDir "scan_url.txt") -Encoding UTF8 }
             if ($Bundle.authorized_get_url) { $Bundle.authorized_get_url | Set-Content -Path (Join-Path $AgentDir "authorized_url.txt") -Encoding UTF8 }
+            # Backfills hub_base_url.txt onto devices installed before this
+            # field existed (2026-12-18 fix) — a device whose primary refresh
+            # still works self-heals with zero reinstall, before it ever
+            # needs the catch-block fallback below.
+            if ($Bundle.hub_base_url) { $Bundle.hub_base_url | Set-Content -Path (Join-Path $AgentDir "hub_base_url.txt") -Encoding UTF8 }
             if ($Bundle.update_available) {
                 # apply_update.ps1 (hourly task) picks this up - never applied
                 # inline here, so a scheduled apply_update run can never read
@@ -24,18 +29,37 @@ if (Test-Path $RefreshFile) {
             }
         } catch {
             # urls_refresh_url.txt is itself a presigned URL with the same
-            # 7-day TTL and nothing re-pushes a fresh one to this laptop —
-            # the 2026-06 fleet heartbeat outage RCA. Fall back to the
-            # server's token-authenticated refresh endpoint (no API key).
+            # TTL and nothing re-pushes a fresh one to this laptop — the
+            # 2026-06 fleet heartbeat outage RCA. Fall back to the server's
+            # token-authenticated refresh endpoint (no API key). This
+            # script is generic and shipped verbatim to every customer via
+            # the self-update bundle, so the fallback target is never baked
+            # in here — it's read from a local file this customer's own
+            # install wrote (hub_base_url.txt), never Giggso's own domain.
             try {
-                $ServerUrl = "https://patronai.giggso.com/agent/url-refresh/$($Cfg.token)"
-                $Bundle = (Invoke-WebRequest -Uri $ServerUrl -TimeoutSec 10 -UseBasicParsing).Content | ConvertFrom-Json
-                if ($Bundle.heartbeat_put_url)  { $Bundle.heartbeat_put_url  | Set-Content -Path $UrlFile -Encoding UTF8 }
-                if ($Bundle.scan_put_url)       { $Bundle.scan_put_url       | Set-Content -Path (Join-Path $AgentDir "scan_url.txt") -Encoding UTF8 }
-                if ($Bundle.authorized_get_url) { $Bundle.authorized_get_url | Set-Content -Path (Join-Path $AgentDir "authorized_url.txt") -Encoding UTF8 }
-                if ($Bundle.update_available) {
-                    $Bundle | Select-Object latest_agent_version, update_bundle_url, update_bundle_sha256 |
-                        ConvertTo-Json | Set-Content -Path (Join-Path $AgentDir "pending_update.json") -Encoding UTF8
+                $HubBaseFile = Join-Path $AgentDir "hub_base_url.txt"
+                $HubBaseUrl = if (Test-Path $HubBaseFile) { (Get-Content $HubBaseFile).Trim() } else { "" }
+                if (-not $HubBaseUrl) {
+                    $__ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+                    "{`"ts`":`"$__ts`",`"type`":`"url_refresh_fallback_skipped`",`"reason`":`"hub_base_url not set`"}" | Add-Content -Path $Log -Encoding UTF8
+                }
+                if ($HubBaseUrl) {
+                    # hub_base_url.txt already carries whatever path prefix
+                    # this deployment's reverse proxy needs (e.g. a
+                    # Raven-bundled install adds /patronai) -- set once at
+                    # mint time by the server, which knows its own layout.
+                    # This path itself stays the one literal every
+                    # deployment shares.
+                    $ServerUrl = "$HubBaseUrl/agent/url-refresh/$($Cfg.token)"
+                    $Bundle = (Invoke-WebRequest -Uri $ServerUrl -TimeoutSec 10 -UseBasicParsing).Content | ConvertFrom-Json
+                    if ($Bundle.heartbeat_put_url)  { $Bundle.heartbeat_put_url  | Set-Content -Path $UrlFile -Encoding UTF8 }
+                    if ($Bundle.scan_put_url)       { $Bundle.scan_put_url       | Set-Content -Path (Join-Path $AgentDir "scan_url.txt") -Encoding UTF8 }
+                    if ($Bundle.authorized_get_url) { $Bundle.authorized_get_url | Set-Content -Path (Join-Path $AgentDir "authorized_url.txt") -Encoding UTF8 }
+                    if ($Bundle.hub_base_url)       { $Bundle.hub_base_url       | Set-Content -Path $HubBaseFile -Encoding UTF8 }
+                    if ($Bundle.update_available) {
+                        $Bundle | Select-Object latest_agent_version, update_bundle_url, update_bundle_sha256 |
+                            ConvertTo-Json | Set-Content -Path (Join-Path $AgentDir "pending_update.json") -Encoding UTF8
+                    }
                 }
             } catch { <# best-effort — retried next cycle #> }
         }

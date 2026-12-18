@@ -9,19 +9,31 @@ REFRESH_URL=$(cat "$AGENT_DIR/urls_refresh_url" 2>/dev/null || echo "")
 if [ -n "$REFRESH_URL" ]; then
   BUNDLE=$(curl -fsSL --max-time 10 "$REFRESH_URL" 2>/dev/null || echo "")
   if [ -z "$BUNDLE" ]; then
-    # urls_refresh_url is itself a presigned URL with the same 7-day TTL
-    # and nothing re-pushes a fresh one to this laptop — the 2026-06 fleet
+    # urls_refresh_url is itself a presigned URL with the same TTL and
+    # nothing re-pushes a fresh one to this laptop — the 2026-06 fleet
     # heartbeat outage RCA. Fall back to the server's token-authenticated
-    # refresh endpoint (no API key needed).
+    # refresh endpoint (no API key needed). This script is generic and
+    # shipped verbatim to every customer via the self-update bundle, so
+    # the fallback target is never baked in here — it's read from a local
+    # file this customer's own install wrote (hub_base_url), never Giggso's
+    # own domain.
     TOKEN=$(python3 -c "import json;print(json.load(open('$AGENT_DIR/config.json'))['token'])" 2>/dev/null)
-    if [ -n "$TOKEN" ]; then
+    HUB_BASE_URL=$(cat "$AGENT_DIR/hub_base_url" 2>/dev/null || echo "")
+    if [ -n "$TOKEN" ] && [ -n "$HUB_BASE_URL" ]; then
       # Feed the URL to curl via -K/stdin rather than the command line — a
       # token embedded directly in argv is visible to any other local user
       # via `ps` / `/proc/<pid>/cmdline` for the process's lifetime
       # (PR#10 review, M1). `printf` here is bash's builtin, not an exec'd
       # process, so the token is never a separate process's argv.
-      BUNDLE=$(printf 'url = "https://patronai.giggso.com/agent/url-refresh/%s"\n' "$TOKEN" \
+      # hub_base_url already carries whatever path PREFIX this deployment's
+      # reverse proxy needs (e.g. a Raven-bundled install adds /patronai) --
+      # set once at mint time by the server, which knows its own layout.
+      # This path itself (/agent/url-refresh/{token}) stays the one literal
+      # every deployment shares, same as the server's own route decorator.
+      BUNDLE=$(printf 'url = "%s/agent/url-refresh/%s"\n' "$HUB_BASE_URL" "$TOKEN" \
                | curl -fsSL --max-time 10 -K - 2>/dev/null || echo "")
+    elif [ -z "$HUB_BASE_URL" ]; then
+      echo "{\"ts\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"type\":\"url_refresh_fallback_skipped\",\"reason\":\"hub_base_url not set\"}" >> "$LOG"
     fi
   fi
   if [ -n "$BUNDLE" ]; then
@@ -33,6 +45,12 @@ for k, fname in (("heartbeat_put_url","heartbeat_url"),
                  ("authorized_get_url","authorized_url")):
     if b.get(k):
         open(os.path.expanduser("~/.patronai/" + fname), "w").write(b[k])
+# Backfills hub_base_url onto devices installed before this field existed
+# (2026-12-18 fix) — works on EITHER a successful primary refresh above or
+# the token-authenticated fallback, so a device whose primary refresh still
+# works self-heals with zero reinstall, before it ever needs the fallback.
+if b.get("hub_base_url"):
+    open(os.path.expanduser("~/.patronai/hub_base_url"), "w").write(b["hub_base_url"])
 # apply_update.sh (hourly cron/launchd job) picks this up - never applied
 # inline here, so a scheduled apply_update run can never read this same
 # heartbeat.sh half-replaced out from under this very process.
