@@ -328,7 +328,15 @@ def test_heartbeat_fallback_uses_customer_hub_not_giggso_domain():
     Hub -- works identically for IAM-role and IAM-user storage, and never
     calls any Giggso-owned domain.
     """
+    # test_retina_link_by_identity.py sets RAVEN_HUB_URL globally at import
+    # time (os.environ.setdefault), so it may already be set by the time
+    # this test runs in the full suite -- explicitly cleared here (and
+    # restored in finally, not just deleted) so this test's expectation of
+    # the standalone/no-prefix case holds regardless of test run order.
+    _prior_customer_domain = os.environ.get("CUSTOMER_DOMAIN")
+    _prior_raven_hub_url = os.environ.get("RAVEN_HUB_URL")
     os.environ["CUSTOMER_DOMAIN"] = "ravenhub.example-customer.test"
+    os.environ.pop("RAVEN_HUB_URL", None)
     try:
         store = _make_real_store()
         result = render_agent_package(
@@ -340,7 +348,14 @@ def test_heartbeat_fallback_uses_customer_hub_not_giggso_domain():
             send_email=False,
         )
     finally:
-        os.environ.pop("CUSTOMER_DOMAIN", None)
+        if _prior_customer_domain is None:
+            os.environ.pop("CUSTOMER_DOMAIN", None)
+        else:
+            os.environ["CUSTOMER_DOMAIN"] = _prior_customer_domain
+        if _prior_raven_hub_url is None:
+            os.environ.pop("RAVEN_HUB_URL", None)
+        else:
+            os.environ["RAVEN_HUB_URL"] = _prior_raven_hub_url
 
     assert result["success"] is True
     sh_key = next(k for k in store._put_calls if k.endswith("setup_agent.sh"))
@@ -385,7 +400,13 @@ def test_write_url_bundle_backfills_hub_base_url_for_existing_devices():
     _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
     from store.agent_store import AgentStore
 
+    # See the matching note in test_heartbeat_fallback_uses_customer_hub_not_
+    # giggso_domain above -- RAVEN_HUB_URL may already be set globally by
+    # test_retina_link_by_identity.py depending on run order.
+    _prior_customer_domain = os.environ.get("CUSTOMER_DOMAIN")
+    _prior_raven_hub_url = os.environ.get("RAVEN_HUB_URL")
     os.environ["CUSTOMER_DOMAIN"] = "ravenhub.example-customer.test"
+    os.environ.pop("RAVEN_HUB_URL", None)
     try:
         store = AgentStore.__new__(AgentStore)
         store.bucket = "test-bucket"
@@ -397,7 +418,14 @@ def test_write_url_bundle_backfills_hub_base_url_for_existing_devices():
 
         ok = store.write_url_bundle("existing-device-token", "mac")
     finally:
-        os.environ.pop("CUSTOMER_DOMAIN", None)
+        if _prior_customer_domain is None:
+            os.environ.pop("CUSTOMER_DOMAIN", None)
+        else:
+            os.environ["CUSTOMER_DOMAIN"] = _prior_customer_domain
+        if _prior_raven_hub_url is None:
+            os.environ.pop("RAVEN_HUB_URL", None)
+        else:
+            os.environ["RAVEN_HUB_URL"] = _prior_raven_hub_url
 
     assert ok is True
     key = next(k for k in put_calls if k.endswith("urls.json"))
@@ -405,16 +433,54 @@ def test_write_url_bundle_backfills_hub_base_url_for_existing_devices():
     assert bundle["hub_base_url"] == "https://ravenhub.example-customer.test"
 
 
-def test_heartbeat_fallback_uses_patronai_agent_path_not_bare_agent():
-    """Confirmed live against the real nginx config (2026-12-18): nginx only
-    exposes /patronai/agent/ externally (rewriting it to bare /agent/ before
-    proxying to patronai_agent_api). A bare /agent/... request from a device
-    falls through to the Hub's own frontend SPA catch-all and gets back
-    200 text/html, not JSON -- silently breaking the url-refresh fallback
-    even with a perfectly correct hub_base_url.
+def test_heartbeat_fallback_path_is_deployment_agnostic():
+    """Review finding (PatronAI#110): heartbeat.sh/.ps1 ship verbatim to
+    EVERY customer, but the two reverse-proxy layouts disagree on the path
+    prefix for this same API -- a Raven-bundled install (giggsosetup)
+    exposes it under /patronai/agent/, while a standalone PatronAI install
+    (this repo's own ghost-ai-scanner/nginx/nginx.conf) exposes it at the
+    bare root, /agent/. Hardcoding either prefix into heartbeat.* breaks the
+    other deployment type.
+
+    Fix: the prefix lives in hub_base_url itself (see agent_store.py's
+    _hub_base_url()), decided once at mint time from RAVEN_HUB_URL -- only
+    ever set on a Raven-bundled install. heartbeat.*'s own request path
+    stays the one literal both layouts agree on: /agent/url-refresh/{token}.
     """
     for fname in ("heartbeat.sh", "heartbeat.ps1"):
         content = (TEMPLATE_DIR / fname).read_text(encoding="utf-8")
-        assert "/patronai/agent/url-refresh/" in content, (
-            f"{fname} must call /patronai/agent/url-refresh/, not bare /agent/url-refresh/"
+        assert "/agent/url-refresh/" in content
+        assert "/patronai/agent/url-refresh/" not in content, (
+            f"{fname} must not hardcode the /patronai prefix -- it belongs in hub_base_url itself"
         )
+
+
+def test_hub_base_url_adds_patronai_prefix_only_when_raven_bundled():
+    """RAVEN_HUB_URL is only ever set on a Raven-bundled install (set in
+    .env by setup.sh, never present in this repo's own docker-compose.yml/
+    docker-compose.dev.yml for a standalone install) -- confirmed via a
+    repo-wide grep. Used here as the signal for which reverse-proxy prefix
+    this deployment needs.
+    """
+    import sys as _sys
+    _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
+    from store.agent_store import _hub_base_url
+
+    _prior_customer_domain = os.environ.get("CUSTOMER_DOMAIN")
+    _prior_raven_hub_url = os.environ.get("RAVEN_HUB_URL")
+    os.environ["CUSTOMER_DOMAIN"] = "ravenhub.example-customer.test"
+    os.environ.pop("RAVEN_HUB_URL", None)
+    try:
+        assert _hub_base_url() == "https://ravenhub.example-customer.test"
+
+        os.environ["RAVEN_HUB_URL"] = "http://raven-backend:8080"
+        assert _hub_base_url() == "https://ravenhub.example-customer.test/patronai"
+    finally:
+        if _prior_customer_domain is None:
+            os.environ.pop("CUSTOMER_DOMAIN", None)
+        else:
+            os.environ["CUSTOMER_DOMAIN"] = _prior_customer_domain
+        if _prior_raven_hub_url is None:
+            os.environ.pop("RAVEN_HUB_URL", None)
+        else:
+            os.environ["RAVEN_HUB_URL"] = _prior_raven_hub_url

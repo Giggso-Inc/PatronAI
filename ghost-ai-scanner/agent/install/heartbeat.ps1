@@ -44,12 +44,13 @@ if (Test-Path $RefreshFile) {
                     "{`"ts`":`"$__ts`",`"type`":`"url_refresh_fallback_skipped`",`"reason`":`"hub_base_url not set`"}" | Add-Content -Path $Log -Encoding UTF8
                 }
                 if ($HubBaseUrl) {
-                    # /patronai/agent/ -- NOT bare /agent/ -- is the externally-
-                    # exposed path nginx proxies to this endpoint (confirmed
-                    # live, 2026-12-18: bare /agent/... falls through to the
-                    # Hub's own frontend SPA catch-all and returns 200 HTML,
-                    # not JSON, silently breaking this fallback).
-                    $ServerUrl = "$HubBaseUrl/patronai/agent/url-refresh/$($Cfg.token)"
+                    # hub_base_url.txt already carries whatever path prefix
+                    # this deployment's reverse proxy needs (e.g. a
+                    # Raven-bundled install adds /patronai) -- set once at
+                    # mint time by the server, which knows its own layout.
+                    # This path itself stays the one literal every
+                    # deployment shares.
+                    $ServerUrl = "$HubBaseUrl/agent/url-refresh/$($Cfg.token)"
                     $Bundle = (Invoke-WebRequest -Uri $ServerUrl -TimeoutSec 10 -UseBasicParsing).Content | ConvertFrom-Json
                     if ($Bundle.heartbeat_put_url)  { $Bundle.heartbeat_put_url  | Set-Content -Path $UrlFile -Encoding UTF8 }
                     if ($Bundle.scan_put_url)       { $Bundle.scan_put_url       | Set-Content -Path (Join-Path $AgentDir "scan_url.txt") -Encoding UTF8 }
