@@ -25,8 +25,14 @@ if [ -n "$REFRESH_URL" ]; then
       # via `ps` / `/proc/<pid>/cmdline` for the process's lifetime
       # (PR#10 review, M1). `printf` here is bash's builtin, not an exec'd
       # process, so the token is never a separate process's argv.
-      BUNDLE=$(printf 'url = "%s/agent/url-refresh/%s"\n' "$HUB_BASE_URL" "$TOKEN" \
+      # /patronai/agent/ -- NOT bare /agent/ -- is the externally-exposed
+      # path nginx proxies to this endpoint (confirmed live, 2026-12-18:
+      # bare /agent/... falls through to the Hub's own frontend SPA catch-
+      # all and returns 200 HTML, not JSON, silently breaking this fallback).
+      BUNDLE=$(printf 'url = "%s/patronai/agent/url-refresh/%s"\n' "$HUB_BASE_URL" "$TOKEN" \
                | curl -fsSL --max-time 10 -K - 2>/dev/null || echo "")
+    elif [ -z "$HUB_BASE_URL" ]; then
+      echo "{\"ts\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\",\"type\":\"url_refresh_fallback_skipped\",\"reason\":\"hub_base_url not set\"}" >> "$LOG"
     fi
   fi
   if [ -n "$BUNDLE" ]; then

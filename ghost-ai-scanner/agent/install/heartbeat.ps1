@@ -39,8 +39,17 @@ if (Test-Path $RefreshFile) {
             try {
                 $HubBaseFile = Join-Path $AgentDir "hub_base_url.txt"
                 $HubBaseUrl = if (Test-Path $HubBaseFile) { (Get-Content $HubBaseFile).Trim() } else { "" }
+                if (-not $HubBaseUrl) {
+                    $__ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+                    "{`"ts`":`"$__ts`",`"type`":`"url_refresh_fallback_skipped`",`"reason`":`"hub_base_url not set`"}" | Add-Content -Path $Log -Encoding UTF8
+                }
                 if ($HubBaseUrl) {
-                    $ServerUrl = "$HubBaseUrl/agent/url-refresh/$($Cfg.token)"
+                    # /patronai/agent/ -- NOT bare /agent/ -- is the externally-
+                    # exposed path nginx proxies to this endpoint (confirmed
+                    # live, 2026-12-18: bare /agent/... falls through to the
+                    # Hub's own frontend SPA catch-all and returns 200 HTML,
+                    # not JSON, silently breaking this fallback).
+                    $ServerUrl = "$HubBaseUrl/patronai/agent/url-refresh/$($Cfg.token)"
                     $Bundle = (Invoke-WebRequest -Uri $ServerUrl -TimeoutSec 10 -UseBasicParsing).Content | ConvertFrom-Json
                     if ($Bundle.heartbeat_put_url)  { $Bundle.heartbeat_put_url  | Set-Content -Path $UrlFile -Encoding UTF8 }
                     if ($Bundle.scan_put_url)       { $Bundle.scan_put_url       | Set-Content -Path (Join-Path $AgentDir "scan_url.txt") -Encoding UTF8 }

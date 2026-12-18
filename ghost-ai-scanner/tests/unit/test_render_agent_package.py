@@ -403,3 +403,18 @@ def test_write_url_bundle_backfills_hub_base_url_for_existing_devices():
     key = next(k for k in put_calls if k.endswith("urls.json"))
     bundle = json.loads(put_calls[key])
     assert bundle["hub_base_url"] == "https://ravenhub.example-customer.test"
+
+
+def test_heartbeat_fallback_uses_patronai_agent_path_not_bare_agent():
+    """Confirmed live against the real nginx config (2026-12-18): nginx only
+    exposes /patronai/agent/ externally (rewriting it to bare /agent/ before
+    proxying to patronai_agent_api). A bare /agent/... request from a device
+    falls through to the Hub's own frontend SPA catch-all and gets back
+    200 text/html, not JSON -- silently breaking the url-refresh fallback
+    even with a perfectly correct hub_base_url.
+    """
+    for fname in ("heartbeat.sh", "heartbeat.ps1"):
+        content = (TEMPLATE_DIR / fname).read_text(encoding="utf-8")
+        assert "/patronai/agent/url-refresh/" in content, (
+            f"{fname} must call /patronai/agent/url-refresh/, not bare /agent/url-refresh/"
+        )
