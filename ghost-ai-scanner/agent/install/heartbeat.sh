@@ -38,6 +38,12 @@ for k, fname in (("heartbeat_put_url","heartbeat_url"),
                  ("authorized_get_url","authorized_url")):
     if b.get(k):
         open(os.path.expanduser("~/.patronai/" + fname), "w").write(b[k])
+# Backfills hub_base_url onto devices installed before this field existed
+# (2026-12-18 fix) — works on EITHER a successful primary refresh above or
+# the token-authenticated fallback, so a device whose primary refresh still
+# works self-heals with zero reinstall, before it ever needs the fallback.
+if b.get("hub_base_url"):
+    open(os.path.expanduser("~/.patronai/hub_base_url"), "w").write(b["hub_base_url"])
 # apply_update.sh (hourly cron/launchd job) picks this up - never applied
 # inline here, so a scheduled apply_update run can never read this same
 # heartbeat.sh half-replaced out from under this very process.

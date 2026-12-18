@@ -37,6 +37,7 @@ from pathlib import Path
 
 from build_agent_artifacts import _build_macos_dmg, _build_windows_exe
 from scan_fragment_loader  import load_scan_fragments
+from store.agent_store     import _hub_base_url
 
 log = logging.getLogger("marauder-scan.render_agent")
 
@@ -144,9 +145,10 @@ def render_agent_package(
     # Written to a local file at install time (NOT baked into heartbeat.*
     # itself — see heartbeat.sh/.ps1 comments) so the self-update bundle,
     # which ships the exact same generic heartbeat.* to every customer,
-    # never needs a per-recipient value substituted into it.
-    customer_domain = (os.environ.get("CUSTOMER_DOMAIN") or "").strip()
-    hub_base_url = f"https://{customer_domain}" if customer_domain else ""
+    # never needs a per-recipient value substituted into it. Same helper
+    # agent_store.write_url_bundle() uses, so a fresh install and a bundle
+    # refresh can never disagree on what this customer's Hub address is.
+    hub_base_url = _hub_base_url()
 
     try:
         from datetime import datetime, timezone, timedelta

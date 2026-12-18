@@ -15,6 +15,11 @@ if (Test-Path $RefreshFile) {
             if ($Bundle.heartbeat_put_url)  { $Bundle.heartbeat_put_url  | Set-Content -Path $UrlFile -Encoding UTF8 }
             if ($Bundle.scan_put_url)       { $Bundle.scan_put_url       | Set-Content -Path (Join-Path $AgentDir "scan_url.txt") -Encoding UTF8 }
             if ($Bundle.authorized_get_url) { $Bundle.authorized_get_url | Set-Content -Path (Join-Path $AgentDir "authorized_url.txt") -Encoding UTF8 }
+            # Backfills hub_base_url.txt onto devices installed before this
+            # field existed (2026-12-18 fix) — a device whose primary refresh
+            # still works self-heals with zero reinstall, before it ever
+            # needs the catch-block fallback below.
+            if ($Bundle.hub_base_url) { $Bundle.hub_base_url | Set-Content -Path (Join-Path $AgentDir "hub_base_url.txt") -Encoding UTF8 }
             if ($Bundle.update_available) {
                 # apply_update.ps1 (hourly task) picks this up - never applied
                 # inline here, so a scheduled apply_update run can never read
@@ -40,6 +45,7 @@ if (Test-Path $RefreshFile) {
                     if ($Bundle.heartbeat_put_url)  { $Bundle.heartbeat_put_url  | Set-Content -Path $UrlFile -Encoding UTF8 }
                     if ($Bundle.scan_put_url)       { $Bundle.scan_put_url       | Set-Content -Path (Join-Path $AgentDir "scan_url.txt") -Encoding UTF8 }
                     if ($Bundle.authorized_get_url) { $Bundle.authorized_get_url | Set-Content -Path (Join-Path $AgentDir "authorized_url.txt") -Encoding UTF8 }
+                    if ($Bundle.hub_base_url)       { $Bundle.hub_base_url       | Set-Content -Path $HubBaseFile -Encoding UTF8 }
                     if ($Bundle.update_available) {
                         $Bundle | Select-Object latest_agent_version, update_bundle_url, update_bundle_sha256 |
                             ConvertTo-Json | Set-Content -Path (Join-Path $AgentDir "pending_update.json") -Encoding UTF8

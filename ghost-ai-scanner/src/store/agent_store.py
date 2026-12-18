@@ -70,6 +70,26 @@ HEARTBEAT_PRESIGN_TTL = 604800  # 7 days  — max AWS IAM presigned PUT TTL
 # real rate limit. Legitimate heartbeat usage only calls this occasionally.
 URL_REFRESH_COOLDOWN_SECS = 60
 
+
+def _hub_base_url() -> str:
+    """This customer's own Hub, for heartbeat.*'s url-refresh fallback.
+
+    Never a Giggso-owned domain — see render_agent_package.py's identical
+    helper for the same reasoning (heartbeat.sh/.ps1 stay generic and are
+    shipped verbatim to every customer via the self-update bundle, so the
+    value is always delivered as data — a local file / a bundle field —
+    never baked into those scripts). Trimmed/normalized defensively since
+    CUSTOMER_DOMAIN is a bare hostname set by setup.sh, not expected to
+    carry a scheme or trailing slash, but a hand-edited .env could.
+    """
+    import os
+    domain = (os.environ.get("CUSTOMER_DOMAIN") or "").strip().rstrip("/")
+    if not domain:
+        return ""
+    if domain.startswith("http://") or domain.startswith("https://"):
+        return domain
+    return f"https://{domain}"
+
 # Org-wide (this bucket IS the org — PatronAI is one deployment per
 # customer) self-update settings blob, following the same small-JSON-under-
 # config/HOOK_AGENTS/ convention as meta.json/status.json/catalog.json
@@ -266,6 +286,14 @@ class AgentStore(BaseStore):
             "heartbeat_put_url":  urls["heartbeat_put_url"],
             "scan_put_url":       urls["scan_put_url"],
             "authorized_get_url": urls["authorized_get_url"],
+            # Backfills hub_base_url onto devices installed BEFORE this field
+            # existed (2026-12-18 fix) — heartbeat.*'s bundle processing
+            # writes it locally whenever present, on EITHER the primary
+            # presigned-GET refresh or this same dict served live via the
+            # /agent/url-refresh/{token} API fallback. Any device whose
+            # primary refresh still works picks this up automatically,
+            # with zero reinstall, before it ever needs the fallback.
+            "hub_base_url":       _hub_base_url(),
         }
         try:
             update_settings = self.get_update_settings()

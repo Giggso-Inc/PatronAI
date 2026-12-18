@@ -328,7 +328,7 @@ def test_heartbeat_fallback_uses_customer_hub_not_giggso_domain():
     Hub -- works identically for IAM-role and IAM-user storage, and never
     calls any Giggso-owned domain.
     """
-    os.environ["CUSTOMER_DOMAIN"] = "ravenhub.enphase-test.com"
+    os.environ["CUSTOMER_DOMAIN"] = "ravenhub.example-customer.test"
     try:
         store = _make_real_store()
         result = render_agent_package(
@@ -346,13 +346,13 @@ def test_heartbeat_fallback_uses_customer_hub_not_giggso_domain():
     sh_key = next(k for k in store._put_calls if k.endswith("setup_agent.sh"))
     rendered = store._put_calls[sh_key].decode("utf-8")
 
-    assert 'HUB_BASE_URL="https://ravenhub.enphase-test.com"' in rendered
+    assert 'HUB_BASE_URL="https://ravenhub.example-customer.test"' in rendered
     assert 'echo "$HUB_BASE_URL"       > "$AGENT_DIR/hub_base_url"' in rendered
     # The inlined heartbeat.sh itself must stay generic -- no customer value
     # baked directly into it, and definitely no hardcoded Giggso domain.
     heartbeat_src = (TEMPLATE_DIR / "heartbeat.sh").read_text(encoding="utf-8")
     assert "patronai.giggso.com" not in heartbeat_src
-    assert "ravenhub.enphase-test.com" not in heartbeat_src
+    assert "ravenhub.example-customer.test" not in heartbeat_src
     assert '$(cat "$AGENT_DIR/hub_base_url"' in heartbeat_src
 
 
@@ -363,3 +363,43 @@ def test_heartbeat_sh_and_ps1_have_no_hardcoded_giggso_domain():
     for fname in ("heartbeat.sh", "heartbeat.ps1"):
         content = (TEMPLATE_DIR / fname).read_text(encoding="utf-8")
         assert "patronai.giggso.com" not in content, f"{fname} still hardcodes the dead Giggso domain"
+
+
+def test_write_url_bundle_backfills_hub_base_url_for_existing_devices():
+    """Review finding (PatronAI#110, Vasumathi-Ravi): hub_base_url is written
+    ONLY at install time by setup_agent.sh/.ps1.template. apply_update.*
+    replaces heartbeat.* and the version file but never other local files
+    (by design -- see its own header comment), so a device installed BEFORE
+    this fix would self-update to the new heartbeat.* and still have no
+    hub_base_url file, silently keeping the no-fallback behavior forever.
+
+    Fix: agent_store.write_url_bundle() (used by BOTH the daily
+    url_refresh_loop's urls.json AND the live /agent/url-refresh/{token} API
+    fallback) now includes hub_base_url in the bundle it mints, and
+    heartbeat.*'s bundle-processing step writes it locally whenever present
+    -- on either a successful primary refresh or the API fallback. Any
+    device whose primary refresh still works self-heals automatically,
+    with zero reinstall, well before it would ever need the fallback.
+    """
+    import sys as _sys
+    _sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "src"))
+    from store.agent_store import AgentStore
+
+    os.environ["CUSTOMER_DOMAIN"] = "ravenhub.example-customer.test"
+    try:
+        store = AgentStore.__new__(AgentStore)
+        store.bucket = "test-bucket"
+        store.s3 = MagicMock()
+        store.s3.generate_presigned_url.return_value = "https://s3.example.com/signed"
+        store.get_update_settings = MagicMock(return_value={"auto_update_enabled": False, "latest_agent_version": ""})
+        put_calls = {}
+        store._put = MagicMock(side_effect=lambda key, body, content_type: put_calls.__setitem__(key, body))
+
+        ok = store.write_url_bundle("existing-device-token", "mac")
+    finally:
+        os.environ.pop("CUSTOMER_DOMAIN", None)
+
+    assert ok is True
+    key = next(k for k in put_calls if k.endswith("urls.json"))
+    bundle = json.loads(put_calls[key])
+    assert bundle["hub_base_url"] == "https://ravenhub.example-customer.test"
