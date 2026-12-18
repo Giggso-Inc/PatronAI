@@ -9,18 +9,23 @@ REFRESH_URL=$(cat "$AGENT_DIR/urls_refresh_url" 2>/dev/null || echo "")
 if [ -n "$REFRESH_URL" ]; then
   BUNDLE=$(curl -fsSL --max-time 10 "$REFRESH_URL" 2>/dev/null || echo "")
   if [ -z "$BUNDLE" ]; then
-    # urls_refresh_url is itself a presigned URL with the same 7-day TTL
-    # and nothing re-pushes a fresh one to this laptop — the 2026-06 fleet
+    # urls_refresh_url is itself a presigned URL with the same TTL and
+    # nothing re-pushes a fresh one to this laptop — the 2026-06 fleet
     # heartbeat outage RCA. Fall back to the server's token-authenticated
-    # refresh endpoint (no API key needed).
+    # refresh endpoint (no API key needed). This script is generic and
+    # shipped verbatim to every customer via the self-update bundle, so
+    # the fallback target is never baked in here — it's read from a local
+    # file this customer's own install wrote (hub_base_url), never Giggso's
+    # own domain.
     TOKEN=$(python3 -c "import json;print(json.load(open('$AGENT_DIR/config.json'))['token'])" 2>/dev/null)
-    if [ -n "$TOKEN" ]; then
+    HUB_BASE_URL=$(cat "$AGENT_DIR/hub_base_url" 2>/dev/null || echo "")
+    if [ -n "$TOKEN" ] && [ -n "$HUB_BASE_URL" ]; then
       # Feed the URL to curl via -K/stdin rather than the command line — a
       # token embedded directly in argv is visible to any other local user
       # via `ps` / `/proc/<pid>/cmdline` for the process's lifetime
       # (PR#10 review, M1). `printf` here is bash's builtin, not an exec'd
       # process, so the token is never a separate process's argv.
-      BUNDLE=$(printf 'url = "https://patronai.giggso.com/agent/url-refresh/%s"\n' "$TOKEN" \
+      BUNDLE=$(printf 'url = "%s/agent/url-refresh/%s"\n' "$HUB_BASE_URL" "$TOKEN" \
                | curl -fsSL --max-time 10 -K - 2>/dev/null || echo "")
     fi
   fi

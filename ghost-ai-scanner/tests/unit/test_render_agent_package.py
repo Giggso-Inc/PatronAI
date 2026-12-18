@@ -308,3 +308,58 @@ def test_scan_ps1_written_to_disk_byte_identical_to_source():
     # delimiter completely untouched -- the exact thing the earlier fix broke.
     assert b"\r\n'@ | Set-Content -Path $PyTmp -Encoding UTF8" in installed_scan_bytes \
         or b"\n'@ | Set-Content -Path $PyTmp -Encoding UTF8" in installed_scan_bytes
+
+
+def test_heartbeat_fallback_uses_customer_hub_not_giggso_domain():
+    """RCA (2026-12-17, Enphase): a self-hosted customer using IAM-role
+    (instance-role) S3 credentials hit ExpiredToken on their presigned URLs
+    within hours, far short of the 7-day TTL requested, because a presigned
+    URL's real validity is capped by its SIGNING credentials' own lifetime,
+    not just ExpiresIn. heartbeat.sh/.ps1's url-refresh fallback was then
+    hardcoded to patronai.giggso.com -- now permanently deleted, so every
+    affected device would retry a dead host forever with zero recovery.
+
+    Fix: heartbeat.sh/.ps1 stay 100% generic (still shipped verbatim by the
+    self-update bundle, see build_agent_update_bundle.py's _UNRESOLVED_RE
+    guard -- a baked-in {{...}} placeholder in either file would break every
+    customer's NEXT self-update). The fallback target instead comes from a
+    local file (hub_base_url / hub_base_url.txt) written once at install
+    time from CUSTOMER_DOMAIN, so it always points at THIS customer's own
+    Hub -- works identically for IAM-role and IAM-user storage, and never
+    calls any Giggso-owned domain.
+    """
+    os.environ["CUSTOMER_DOMAIN"] = "ravenhub.enphase-test.com"
+    try:
+        store = _make_real_store()
+        result = render_agent_package(
+            recipient_name="Regression Test",
+            recipient_email="regression2@example.com",
+            os_type="mac",
+            store=store,
+            renderer=_real_agent_renderer,
+            send_email=False,
+        )
+    finally:
+        os.environ.pop("CUSTOMER_DOMAIN", None)
+
+    assert result["success"] is True
+    sh_key = next(k for k in store._put_calls if k.endswith("setup_agent.sh"))
+    rendered = store._put_calls[sh_key].decode("utf-8")
+
+    assert 'HUB_BASE_URL="https://ravenhub.enphase-test.com"' in rendered
+    assert 'echo "$HUB_BASE_URL"       > "$AGENT_DIR/hub_base_url"' in rendered
+    # The inlined heartbeat.sh itself must stay generic -- no customer value
+    # baked directly into it, and definitely no hardcoded Giggso domain.
+    heartbeat_src = (TEMPLATE_DIR / "heartbeat.sh").read_text(encoding="utf-8")
+    assert "patronai.giggso.com" not in heartbeat_src
+    assert "ravenhub.enphase-test.com" not in heartbeat_src
+    assert '$(cat "$AGENT_DIR/hub_base_url"' in heartbeat_src
+
+
+def test_heartbeat_sh_and_ps1_have_no_hardcoded_giggso_domain():
+    """Belt-and-suspenders: neither per-device script -- which the
+    self-update bundle ships verbatim, unmodified, to every existing
+    customer -- may ever hardcode a Giggso-owned domain again."""
+    for fname in ("heartbeat.sh", "heartbeat.ps1"):
+        content = (TEMPLATE_DIR / fname).read_text(encoding="utf-8")
+        assert "patronai.giggso.com" not in content, f"{fname} still hardcodes the dead Giggso domain"

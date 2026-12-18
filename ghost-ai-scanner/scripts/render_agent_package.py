@@ -141,6 +141,12 @@ def render_agent_package(
     company = os.environ.get("COMPANY_NAME", "PatronAI")
     # Authorised domains as comma-separated string baked into the script
     auth_domains_str = ",".join(authorized_domains) if authorized_domains else ""
+    # Written to a local file at install time (NOT baked into heartbeat.*
+    # itself — see heartbeat.sh/.ps1 comments) so the self-update bundle,
+    # which ships the exact same generic heartbeat.* to every customer,
+    # never needs a per-recipient value substituted into it.
+    customer_domain = (os.environ.get("CUSTOMER_DOMAIN") or "").strip()
+    hub_base_url = f"https://{customer_domain}" if customer_domain else ""
 
     try:
         from datetime import datetime, timezone, timedelta
@@ -241,6 +247,7 @@ def render_agent_package(
             "URLS_REFRESH_URL":    "PENDING",
             "AUTHORIZED_DOMAINS":  auth_domains_str,
             "AGENT_VERSION":       agent_version,
+            "HUB_BASE_URL":        hub_base_url,
             "INLINE_SCAN_PYTHON":  inline_scan_python,
             "INLINE_DIAGNOSE_SH":  inline_diagnose_sh,
             "INLINE_DIAGNOSE_PS1": inline_diagnose_ps1,
@@ -294,6 +301,7 @@ def render_agent_package(
             "URLS_REFRESH_URL":   urls.get("urls_refresh_url", ""),
             "AUTHORIZED_DOMAINS": auth_domains_str,  # fallback if URL unreachable
             "AGENT_VERSION":      agent_version,
+            "HUB_BASE_URL":       hub_base_url,
             "INLINE_SCAN_PYTHON": inline_scan_python,
             "INLINE_DIAGNOSE_SH":  inline_diagnose_sh,
             "INLINE_DIAGNOSE_PS1": inline_diagnose_ps1,

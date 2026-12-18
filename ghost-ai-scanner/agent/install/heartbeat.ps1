@@ -24,18 +24,26 @@ if (Test-Path $RefreshFile) {
             }
         } catch {
             # urls_refresh_url.txt is itself a presigned URL with the same
-            # 7-day TTL and nothing re-pushes a fresh one to this laptop —
-            # the 2026-06 fleet heartbeat outage RCA. Fall back to the
-            # server's token-authenticated refresh endpoint (no API key).
+            # TTL and nothing re-pushes a fresh one to this laptop — the
+            # 2026-06 fleet heartbeat outage RCA. Fall back to the server's
+            # token-authenticated refresh endpoint (no API key). This
+            # script is generic and shipped verbatim to every customer via
+            # the self-update bundle, so the fallback target is never baked
+            # in here — it's read from a local file this customer's own
+            # install wrote (hub_base_url.txt), never Giggso's own domain.
             try {
-                $ServerUrl = "https://patronai.giggso.com/agent/url-refresh/$($Cfg.token)"
-                $Bundle = (Invoke-WebRequest -Uri $ServerUrl -TimeoutSec 10 -UseBasicParsing).Content | ConvertFrom-Json
-                if ($Bundle.heartbeat_put_url)  { $Bundle.heartbeat_put_url  | Set-Content -Path $UrlFile -Encoding UTF8 }
-                if ($Bundle.scan_put_url)       { $Bundle.scan_put_url       | Set-Content -Path (Join-Path $AgentDir "scan_url.txt") -Encoding UTF8 }
-                if ($Bundle.authorized_get_url) { $Bundle.authorized_get_url | Set-Content -Path (Join-Path $AgentDir "authorized_url.txt") -Encoding UTF8 }
-                if ($Bundle.update_available) {
-                    $Bundle | Select-Object latest_agent_version, update_bundle_url, update_bundle_sha256 |
-                        ConvertTo-Json | Set-Content -Path (Join-Path $AgentDir "pending_update.json") -Encoding UTF8
+                $HubBaseFile = Join-Path $AgentDir "hub_base_url.txt"
+                $HubBaseUrl = if (Test-Path $HubBaseFile) { (Get-Content $HubBaseFile).Trim() } else { "" }
+                if ($HubBaseUrl) {
+                    $ServerUrl = "$HubBaseUrl/agent/url-refresh/$($Cfg.token)"
+                    $Bundle = (Invoke-WebRequest -Uri $ServerUrl -TimeoutSec 10 -UseBasicParsing).Content | ConvertFrom-Json
+                    if ($Bundle.heartbeat_put_url)  { $Bundle.heartbeat_put_url  | Set-Content -Path $UrlFile -Encoding UTF8 }
+                    if ($Bundle.scan_put_url)       { $Bundle.scan_put_url       | Set-Content -Path (Join-Path $AgentDir "scan_url.txt") -Encoding UTF8 }
+                    if ($Bundle.authorized_get_url) { $Bundle.authorized_get_url | Set-Content -Path (Join-Path $AgentDir "authorized_url.txt") -Encoding UTF8 }
+                    if ($Bundle.update_available) {
+                        $Bundle | Select-Object latest_agent_version, update_bundle_url, update_bundle_sha256 |
+                            ConvertTo-Json | Set-Content -Path (Join-Path $AgentDir "pending_update.json") -Encoding UTF8
+                    }
                 }
             } catch { <# best-effort — retried next cycle #> }
         }
