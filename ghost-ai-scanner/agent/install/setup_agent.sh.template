@@ -51,10 +51,29 @@ command -v crontab >/dev/null 2>&1 || _HAVE_CRON=0
 # $PY is the interpreter that can import bcrypt, used for the code check below.
 # Unchanged fast path: when the system python3 already has bcrypt, PY stays
 # python3 and this block does nothing at all.
+#
+# Plain `pip install` fails outright with "CERTIFICATE_VERIFY_FAILED:
+# self-signed certificate in certificate chain" on any machine where a local
+# TLS-intercepting proxy sits in front of all HTTPS traffic (a corporate
+# proxy, or CoworkDLP's own mitm proxy already active on this machine) and
+# whose root CA isn't in pip's own trust store - reproduced live: pip's
+# "Retrying..." loop against /simple/bcrypt/ exhausts and bcrypt never
+# installs. `--trusted-host` is pip's own documented escape hatch for
+# exactly this (skips cert verification for the named hosts only, not a
+# global TLS downgrade) - only tried as a fallback after a plain install
+# fails, so a network-down machine (not a cert issue) still fails the same
+# way as before.
+_TRUSTED_HOSTS="--trusted-host pypi.org --trusted-host files.pythonhosted.org --trusted-host pypi.python.org"
+_pip_install_bcrypt() {
+  # $1 = the pip executable to use (pip3, or a venv's own pip)
+  "$1" install --quiet "bcrypt>=4.0.0" 2>/dev/null \
+    || "$1" install --quiet $_TRUSTED_HOSTS "bcrypt>=4.0.0" 2>/dev/null
+}
+
 PY=python3
 if ! $PY -c "import bcrypt" 2>/dev/null; then
   _info "Installing bcrypt..."
-  if pip3 install --quiet "bcrypt>=4.0.0" 2>/dev/null && $PY -c "import bcrypt" 2>/dev/null; then
+  if _pip_install_bcrypt pip3 && $PY -c "import bcrypt" 2>/dev/null; then
     :
   else
     # PEP 668: Debian 12+, Ubuntu 23.04+ and Fedora 38+ refuse system-wide pip
@@ -62,15 +81,23 @@ if ! $PY -c "import bcrypt" 2>/dev/null; then
     # old unconditional `pip3 install || _die` aborted the installer on every
     # current distro. A private venv keeps the host interpreter untouched, which
     # is what PEP 668 is protecting - preferable to --break-system-packages.
-    _info "System-wide install refused (PEP 668) - using a private virtualenv instead."
+    _info "System-wide install refused or failed (PEP 668, or a proxy/certificate issue) - trying a private virtualenv instead."
     mkdir -p "$AGENT_DIR"
     python3 -m venv "$AGENT_DIR/.venv" >/dev/null 2>&1 \
       || _die "Cannot create a virtualenv at $AGENT_DIR/.venv. On Debian/Ubuntu: sudo apt-get install -y python3-venv"
-    "$AGENT_DIR/.venv/bin/pip" install --quiet "bcrypt>=4.0.0" \
-      || _die "Cannot install bcrypt into $AGENT_DIR/.venv."
-    PY="$AGENT_DIR/.venv/bin/python"
+    if _pip_install_bcrypt "$AGENT_DIR/.venv/bin/pip"; then
+      PY="$AGENT_DIR/.venv/bin/python"
+    fi
   fi
 fi
+# Do NOT silently continue if bcrypt still isn't importable after every
+# attempt above - without this check, the OTP-validation step further down
+# would hit the exact same ImportError and (before this fix) misreport it
+# as "Invalid OTP", even though the code the user typed was never actually
+# checked. Fail honestly here, with the real cause, before even bothering
+# to validate the OTP.
+$PY -c "import bcrypt" 2>/dev/null \
+  || _die "Could not verify the OTP: the required 'bcrypt' Python package could not be installed (pip install failed, most likely a proxy/certificate issue on this machine intercepting the connection to PyPI). This is NOT an invalid-code error - fix network/proxy/certificate access to pypi.org and files.pythonhosted.org, then re-run this installer."
 
 # ── OTP prompt (accepts non-interactive OTP via env var) ─────
 # Standalone installs prompt the user, exactly as before. When invoked

@@ -382,17 +382,42 @@ if (-not (Test-PythonAvailable)) {
 # failing import degrades to a normal non-zero exit instead of a
 # terminating exception, matching the documented fix pattern elsewhere
 # in this codebase.
-$prevEap = $ErrorActionPreference
-$ErrorActionPreference = "Continue"
-try {
-    $bcryptOk = python -c "import bcrypt; print('ok')" 2>$null
-} finally {
-    $ErrorActionPreference = $prevEap
+function Test-BcryptImportable {
+    $prevEapBc = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $out = python -c "import bcrypt; print('ok')" 2>$null
+    } finally {
+        $ErrorActionPreference = $prevEapBc
+    }
+    return ($out -eq "ok")
 }
-if ($bcryptOk -ne "ok") {
+
+if (-not (Test-BcryptImportable)) {
     Write-Info "Installing bcrypt..."
-    pip install --quiet "bcrypt>=4.0.0" | Out-Null
+    # Plain `pip install` fails outright with "CERTIFICATE_VERIFY_FAILED:
+    # self-signed certificate in certificate chain" on any machine where a
+    # local TLS-intercepting proxy sits in front of all HTTPS traffic (e.g. a
+    # corporate proxy, or CoworkDLP's own mitm proxy already active on this
+    # machine) and whose root CA isn't in pip's own trust store - reproduced
+    # live: pip's "Retrying..." loop against /simple/bcrypt/ exhausts and
+    # bcrypt never installs. `--trusted-host` is pip's own documented escape
+    # hatch for exactly this (skips cert verification for the named hosts
+    # only, not a global TLS downgrade) - try plain first, only fall back to
+    # it on a verify failure, and the quiet $? check means a network-down
+    # machine (not a cert issue) still fails the same way as before.
+    pip install --quiet "bcrypt>=4.0.0" 2>$null | Out-Null
+    if (-not (Test-BcryptImportable)) {
+        Write-Info "Default pip install didn't work (likely a proxy/certificate in the way) - retrying with --trusted-host..."
+        pip install --quiet --trusted-host pypi.org --trusted-host files.pythonhosted.org --trusted-host pypi.python.org "bcrypt>=4.0.0" 2>$null | Out-Null
+    }
 }
+# Do NOT silently continue if bcrypt still isn't importable after both
+# attempts above - without this check, the OTP-validation step further down
+# would hit the exact same ImportError and (before this fix) misreport it as
+# "Invalid OTP", even though the code the user typed was never actually
+# checked. Fail honestly, here, with the real cause.
+$BcryptAvailable = Test-BcryptImportable
 
 # ── Prompt for OTP (accepts non-interactive OTP via env var) ─
 # Standalone installs prompt, exactly as before. When invoked by
@@ -437,6 +462,15 @@ e = datetime.fromisoformat('$Expires')
 print('yes' if datetime.now(timezone.utc) > e else 'no')
 "@
 if ($Expired -eq "yes") { Write-Fail "Installation package has expired. Request a new one." }
+
+# Fail honestly here, before even attempting the check below, if bcrypt
+# never became importable (both install attempts above failed) - otherwise
+# the python call right below would hit the same ImportError and this
+# script would report "Invalid OTP" for a dependency problem that has
+# nothing to do with the code the user typed.
+if (-not $BcryptAvailable) {
+    Write-Fail "Could not verify the OTP: the required 'bcrypt' Python package could not be installed (pip install failed, most likely a proxy/certificate issue on this machine intercepting the connection to PyPI). This is NOT an invalid-code error - fix network/proxy/certificate access to pypi.org and files.pythonhosted.org, then re-run this installer."
+}
 
 $Valid = python -c @"
 import bcrypt
