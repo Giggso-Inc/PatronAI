@@ -386,11 +386,19 @@ function Test-BcryptImportable {
     $prevEapBc = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $out = python -c "import bcrypt; print('ok')" 2>$null
+        python -c "import bcrypt; print('ok')" 2>$null | Out-Null
+        $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEapBc
     }
-    return ($out -eq "ok")
+    # Gate on the process exit code, not stdout equality (`$out -eq "ok"`):
+    # per raven-pr-review, any stdout noise from python (a warning, a site
+    # customization print, locale output) would make a strict string-equality
+    # check return false and misreport bcrypt as missing even though it
+    # imports fine. The exit code is what the Bash template already checks
+    # (`$PY -c "import bcrypt" 2>/dev/null`) - this matches that, and is
+    # immune to incidental stdout content.
+    return ($code -eq 0)
 }
 
 if (-not (Test-BcryptImportable)) {
@@ -402,32 +410,41 @@ if (-not (Test-BcryptImportable)) {
     # machine) and whose root CA isn't in pip's own trust store - reproduced
     # live: pip's "Retrying..." loop against /simple/bcrypt/ exhausts and
     # bcrypt never installs. `--trusted-host` is pip's own documented escape
-    # hatch for exactly this (skips cert verification for the named hosts
-    # only, not a global TLS downgrade) - try plain first, and ONLY fall back
-    # to it when the captured output actually shows a certificate-verify
-    # failure, never on a bare network error (that still fails the same way
-    # as before, which is correct: --trusted-host would not have helped).
+    # hatch for this, but a TLS-intercepting MITM produces the exact same
+    # CERTIFICATE_VERIFY_FAILED signature as a legitimate corporate proxy, so
+    # gating on that signature alone cannot tell the two apart - per
+    # raven-pr-review's second pass, the retry is therefore opt-in only
+    # (PATRONAI_ALLOW_INSECURE_PYPI=1), never automatic. The preferred fix
+    # for a legitimate proxy is trusting its CA properly (PIP_CERT pointing
+    # at the proxy's root CA, or `pip install --use-feature=truststore` on
+    # pip >= 24.2) - both verify against a real trust anchor instead of
+    # skipping verification.
     # Both pip calls are run under the same Continue-scoping as
     # Test-BcryptImportable above - pip's own retry warnings land on stderr,
     # and under $ErrorActionPreference = "Stop" (set at the top of this
     # script) that stderr output would otherwise throw a terminating
     # NativeCommandError before the fallback below ever runs.
+    $BcryptSpec = "bcrypt>=4.0.0,<5.0.0"
     $prevEapPip = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $pipOut = (pip install --quiet "bcrypt>=4.0.0" 2>&1 | Out-String)
+        $pipOut = (pip install --quiet $BcryptSpec 2>&1 | Out-String)
     } finally {
         $ErrorActionPreference = $prevEapPip
     }
     if (-not (Test-BcryptImportable)) {
         if ($pipOut -match "CERTIFICATE_VERIFY_FAILED|SSL: CERTIFICATE|SSLCertVerificationError") {
-            Write-Info "pip install hit a certificate-verification failure (likely a local proxy/MITM) - retrying with --trusted-host for pypi.org only..."
-            $prevEapPip2 = $ErrorActionPreference
-            $ErrorActionPreference = "Continue"
-            try {
-                pip install --quiet --trusted-host pypi.org --trusted-host files.pythonhosted.org --trusted-host pypi.python.org "bcrypt>=4.0.0" 2>&1 | Out-Null
-            } finally {
-                $ErrorActionPreference = $prevEapPip2
+            if ($env:PATRONAI_ALLOW_INSECURE_PYPI -eq "1") {
+                Write-Info "pip install hit a certificate-verification failure and PATRONAI_ALLOW_INSECURE_PYPI=1 is set - retrying with --trusted-host for pypi.org only (certificate verification is skipped for this install)..."
+                $prevEapPip2 = $ErrorActionPreference
+                $ErrorActionPreference = "Continue"
+                try {
+                    pip install --quiet --trusted-host pypi.org --trusted-host files.pythonhosted.org --trusted-host pypi.python.org $BcryptSpec 2>&1 | Out-Null
+                } finally {
+                    $ErrorActionPreference = $prevEapPip2
+                }
+            } else {
+                Write-Info "pip install hit a certificate-verification failure (likely a local proxy/MITM). Not retrying insecurely by default - either fix the proxy's CA trust (see PIP_CERT / pip's --use-feature=truststore), or set PATRONAI_ALLOW_INSECURE_PYPI=1 to allow a --trusted-host retry for pypi.org only."
             }
         }
     }
@@ -489,7 +506,7 @@ if ($Expired -eq "yes") { Write-Fail "Installation package has expired. Request 
 # script would report "Invalid OTP" for a dependency problem that has
 # nothing to do with the code the user typed.
 if (-not $BcryptAvailable) {
-    Write-Fail "Could not verify the OTP: the required 'bcrypt' Python package could not be installed (pip install failed, most likely a proxy/certificate issue on this machine intercepting the connection to PyPI). This is NOT an invalid-code error - fix network/proxy/certificate access to pypi.org and files.pythonhosted.org, then re-run this installer."
+    Write-Fail "Could not verify the OTP: the required 'bcrypt' Python package could not be installed (pip install failed, most likely a proxy/certificate issue on this machine intercepting the connection to PyPI). This is NOT an invalid-code error - fix network/proxy/certificate access to pypi.org and files.pythonhosted.org (or set PIP_CERT to your proxy's root CA), then re-run this installer. If you've confirmed this is a trusted proxy and want to bypass certificate verification for pypi.org only, set PATRONAI_ALLOW_INSECURE_PYPI=1 and re-run."
 }
 
 $Valid = python -c @"

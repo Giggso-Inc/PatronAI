@@ -58,20 +58,34 @@ command -v crontab >/dev/null 2>&1 || _HAVE_CRON=0
 # proxy, or CoworkDLP's own mitm proxy already active on this machine) and
 # whose root CA isn't in pip's own trust store - reproduced live: pip's
 # "Retrying..." loop against /simple/bcrypt/ exhausts and bcrypt never
-# installs. `--trusted-host` is pip's own documented escape hatch for
-# exactly this (skips cert verification for the named hosts only, not a
-# global TLS downgrade) - only tried as a fallback when the captured output
-# actually shows a certificate-verify failure, never on a bare network
-# error (a network-down machine still fails the same way as before, which
-# is correct: --trusted-host would not have helped it anyway).
+# installs. `--trusted-host` is pip's own documented escape hatch for this,
+# but a TLS-intercepting MITM produces the exact same CERTIFICATE_VERIFY_FAILED
+# signature as a legitimate corporate proxy, so gating on that signature alone
+# cannot tell the two apart - per raven-pr-review's second pass, the retry is
+# therefore opt-in only (PATRONAI_ALLOW_INSECURE_PYPI=1), never automatic. The
+# preferred fix for a legitimate proxy is trusting its CA properly: either
+# `pip install --use-feature=truststore` (uses the OS trust store directly,
+# pip >= 24.2) or PIP_CERT pointing at the proxy's root CA - both verify
+# against a real trust anchor instead of skipping verification. The version
+# pin now has an upper bound (still no --require-hashes: that needs a
+# per-platform hash list pip would have to fetch over the same
+# possibly-intercepted connection first, so it doesn't add real protection
+# here without a vendored hash file - left as a known follow-up, not silently
+# claimed as done).
+_BCRYPT_SPEC="bcrypt>=4.0.0,<5.0.0"
 _TRUSTED_HOSTS="--trusted-host pypi.org --trusted-host files.pythonhosted.org --trusted-host pypi.python.org"
 _pip_install_bcrypt() {
   # $1 = the pip executable to use (pip3, or a venv's own pip)
   local _pip_err
-  _pip_err="$("$1" install --quiet "bcrypt>=4.0.0" 2>&1 1>/dev/null)" && return 0
+  _pip_err="$("$1" install --quiet "$_BCRYPT_SPEC" 2>&1 1>/dev/null)" && return 0
   if printf '%s' "$_pip_err" | grep -qiE "CERTIFICATE_VERIFY_FAILED|SSL: CERTIFICATE|SSLCertVerificationError"; then
-    _info "pip install hit a certificate-verification failure (likely a local proxy/MITM) - retrying with --trusted-host for pypi.org only..."
-    "$1" install --quiet $_TRUSTED_HOSTS "bcrypt>=4.0.0" 2>/dev/null
+    if [ "${PATRONAI_ALLOW_INSECURE_PYPI:-}" = "1" ]; then
+      _info "pip install hit a certificate-verification failure and PATRONAI_ALLOW_INSECURE_PYPI=1 is set - retrying with --trusted-host for pypi.org only (certificate verification is skipped for this install)..."
+      "$1" install --quiet $_TRUSTED_HOSTS "$_BCRYPT_SPEC" 2>/dev/null
+    else
+      _info "pip install hit a certificate-verification failure (likely a local proxy/MITM). Not retrying insecurely by default - either fix the proxy's CA trust (see PIP_CERT / pip's --use-feature=truststore), or set PATRONAI_ALLOW_INSECURE_PYPI=1 to allow a --trusted-host retry for pypi.org only."
+      return 1
+    fi
   else
     return 1
   fi
@@ -104,7 +118,7 @@ fi
 # checked. Fail honestly here, with the real cause, before even bothering
 # to validate the OTP.
 $PY -c "import bcrypt" 2>/dev/null \
-  || _die "Could not verify the OTP: the required 'bcrypt' Python package could not be installed (pip install failed, most likely a proxy/certificate issue on this machine intercepting the connection to PyPI). This is NOT an invalid-code error - fix network/proxy/certificate access to pypi.org and files.pythonhosted.org, then re-run this installer."
+  || _die "Could not verify the OTP: the required 'bcrypt' Python package could not be installed (pip install failed, most likely a proxy/certificate issue on this machine intercepting the connection to PyPI). This is NOT an invalid-code error - fix network/proxy/certificate access to pypi.org and files.pythonhosted.org (or set PIP_CERT to your proxy's root CA), then re-run this installer. If you've confirmed this is a trusted proxy and want to bypass certificate verification for pypi.org only, set PATRONAI_ALLOW_INSECURE_PYPI=1 and re-run."
 
 # ── OTP prompt (accepts non-interactive OTP via env var) ─────
 # Standalone installs prompt the user, exactly as before. When invoked
