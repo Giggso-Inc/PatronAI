@@ -60,14 +60,21 @@ command -v crontab >/dev/null 2>&1 || _HAVE_CRON=0
 # "Retrying..." loop against /simple/bcrypt/ exhausts and bcrypt never
 # installs. `--trusted-host` is pip's own documented escape hatch for
 # exactly this (skips cert verification for the named hosts only, not a
-# global TLS downgrade) - only tried as a fallback after a plain install
-# fails, so a network-down machine (not a cert issue) still fails the same
-# way as before.
+# global TLS downgrade) - only tried as a fallback when the captured output
+# actually shows a certificate-verify failure, never on a bare network
+# error (a network-down machine still fails the same way as before, which
+# is correct: --trusted-host would not have helped it anyway).
 _TRUSTED_HOSTS="--trusted-host pypi.org --trusted-host files.pythonhosted.org --trusted-host pypi.python.org"
 _pip_install_bcrypt() {
   # $1 = the pip executable to use (pip3, or a venv's own pip)
-  "$1" install --quiet "bcrypt>=4.0.0" 2>/dev/null \
-    || "$1" install --quiet $_TRUSTED_HOSTS "bcrypt>=4.0.0" 2>/dev/null
+  local _pip_err
+  _pip_err="$("$1" install --quiet "bcrypt>=4.0.0" 2>&1 1>/dev/null)" && return 0
+  if printf '%s' "$_pip_err" | grep -qiE "CERTIFICATE_VERIFY_FAILED|SSL: CERTIFICATE|SSLCertVerificationError"; then
+    _info "pip install hit a certificate-verification failure (likely a local proxy/MITM) - retrying with --trusted-host for pypi.org only..."
+    "$1" install --quiet $_TRUSTED_HOSTS "bcrypt>=4.0.0" 2>/dev/null
+  else
+    return 1
+  fi
 }
 
 PY=python3

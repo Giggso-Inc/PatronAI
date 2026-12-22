@@ -403,13 +403,33 @@ if (-not (Test-BcryptImportable)) {
     # live: pip's "Retrying..." loop against /simple/bcrypt/ exhausts and
     # bcrypt never installs. `--trusted-host` is pip's own documented escape
     # hatch for exactly this (skips cert verification for the named hosts
-    # only, not a global TLS downgrade) - try plain first, only fall back to
-    # it on a verify failure, and the quiet $? check means a network-down
-    # machine (not a cert issue) still fails the same way as before.
-    pip install --quiet "bcrypt>=4.0.0" 2>$null | Out-Null
+    # only, not a global TLS downgrade) - try plain first, and ONLY fall back
+    # to it when the captured output actually shows a certificate-verify
+    # failure, never on a bare network error (that still fails the same way
+    # as before, which is correct: --trusted-host would not have helped).
+    # Both pip calls are run under the same Continue-scoping as
+    # Test-BcryptImportable above - pip's own retry warnings land on stderr,
+    # and under $ErrorActionPreference = "Stop" (set at the top of this
+    # script) that stderr output would otherwise throw a terminating
+    # NativeCommandError before the fallback below ever runs.
+    $prevEapPip = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $pipOut = (pip install --quiet "bcrypt>=4.0.0" 2>&1 | Out-String)
+    } finally {
+        $ErrorActionPreference = $prevEapPip
+    }
     if (-not (Test-BcryptImportable)) {
-        Write-Info "Default pip install didn't work (likely a proxy/certificate in the way) - retrying with --trusted-host..."
-        pip install --quiet --trusted-host pypi.org --trusted-host files.pythonhosted.org --trusted-host pypi.python.org "bcrypt>=4.0.0" 2>$null | Out-Null
+        if ($pipOut -match "CERTIFICATE_VERIFY_FAILED|SSL: CERTIFICATE|SSLCertVerificationError") {
+            Write-Info "pip install hit a certificate-verification failure (likely a local proxy/MITM) - retrying with --trusted-host for pypi.org only..."
+            $prevEapPip2 = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+                pip install --quiet --trusted-host pypi.org --trusted-host files.pythonhosted.org --trusted-host pypi.python.org "bcrypt>=4.0.0" 2>&1 | Out-Null
+            } finally {
+                $ErrorActionPreference = $prevEapPip2
+            }
+        }
     }
 }
 # Do NOT silently continue if bcrypt still isn't importable after both
