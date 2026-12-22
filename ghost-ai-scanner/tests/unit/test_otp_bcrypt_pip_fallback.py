@@ -79,12 +79,16 @@ def _write_fake_pip(tmp_path: Path, first_call_behavior: str) -> "tuple[Path, Pa
     else:
         first_failure_stderr = None
 
+    # calls_log must be passed to bash as a POSIX path - a raw Windows path
+    # (C:\...\calls.log) breaks the >> redirect under Git Bash, since bash
+    # does not treat backslashes as separators (caught by raven-pr-review).
+    calls_log_posix = calls_log.as_posix()
     fake_pip = tmp_path / "pip"
     fake_pip.write_text(
         textwrap.dedent(
             f"""\
             #!/usr/bin/env bash
-            echo "$@" >> "{calls_log}"
+            echo "$@" >> "{calls_log_posix}"
             if printf '%s\\n' "$@" | grep -q -- "--trusted-host"; then
               exit 0
             fi
@@ -108,14 +112,21 @@ def _run(src: str, calls_log: Path, fake_pip: Path, env_extra: str = "") -> subp
         set -uo pipefail
         _info() {{ :; }}
         {src}
+        unset PATRONAI_ALLOW_INSECURE_PYPI
         {env_extra}
         _pip_install_bcrypt "{fake_pip_posix}"
         echo "RC=$?"
         """
     )
+    # Start from a clean env rather than passing the caller's through: a
+    # developer with PATRONAI_ALLOW_INSECURE_PYPI=1 already exported in their
+    # shell would otherwise make test_cert_failure_without_opt_in_... fail
+    # (caught by raven-pr-review). The explicit `unset` above is the real
+    # belt-and-suspenders guard; this is the second layer.
+    env = {k: v for k, v in os.environ.items() if k != "PATRONAI_ALLOW_INSECURE_PYPI"}
     return subprocess.run(
         ["bash", "-c", script],
-        capture_output=True, text=True, timeout=15,
+        capture_output=True, text=True, timeout=15, env=env,
     )
 
 
