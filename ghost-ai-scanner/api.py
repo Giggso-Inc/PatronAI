@@ -43,6 +43,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "scripts"))
 
 from fastapi import FastAPI, HTTPException, Depends, Security, Query, Response
+from fastapi.openapi.docs import get_redoc_html, get_swagger_ui_html
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel, EmailStr
 
@@ -96,7 +97,23 @@ app = FastAPI(
     description="Deploy Agents status, user risk reports, and AI-governance posture scores.",
     version="2.0.0",
     lifespan=_lifespan,
+    docs_url=None,
+    redoc_url=None,
+    servers=[{"url": "./"}],
 )
+
+
+# Docs pages load the definition by a relative address, and the definition names
+# its own folder as the server. Behind a prefix such as /api/ghost they then stay
+# on this service instead of reaching whatever sits at the site root.
+@app.get("/docs", include_in_schema=False)
+def swagger_docs():
+    return get_swagger_ui_html(openapi_url="openapi.json", title=f"{app.title} - Swagger UI")
+
+
+@app.get("/redoc", include_in_schema=False)
+def redoc_docs():
+    return get_redoc_html(openapi_url="openapi.json", title=f"{app.title} - ReDoc")
 
 _bearer  = HTTPBearer(auto_error=False)
 _API_KEY = os.environ.get("API_KEY", "")
