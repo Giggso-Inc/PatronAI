@@ -52,7 +52,7 @@ try {
     $Result = python $PyTmp 2>>$LogPath
     # Log non-zero exit so a crash is distinguishable from "scan found nothing".
     if ($LASTEXITCODE -ne 0) {
-        $Ts = Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ"
+        $Ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
         Add-Content -Path $LogPath -Value "{`"ts`":`"$Ts`",`"type`":`"scan_error`",`"exit_code`":$LASTEXITCODE}"
     }
 } finally {
@@ -60,8 +60,16 @@ try {
 }
 
 if ($Result) {
+    # One line per upload, as run_scan.sh writes on Mac/Linux: the updater's
+    # probation counts the 2xx ones (0 when nothing answered).
+    $ScanStatus = 0
     try {
-        Invoke-WebRequest -Uri $ScanUrl -Method Put -Body $Result `
-            -ContentType "application/json" -TimeoutSec 30 -UseBasicParsing | Out-Null
-    } catch { <# non-fatal #> }
+        $Resp = Invoke-WebRequest -Uri $ScanUrl -Method Put -Body $Result `
+            -ContentType "application/json" -TimeoutSec 30 -UseBasicParsing
+        $ScanStatus = [int]$Resp.StatusCode
+    } catch {
+        if ($_.Exception.Response) { $ScanStatus = [int]$_.Exception.Response.StatusCode }
+    }
+    $Ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+    Add-Content -Path $LogPath -Value "{`"ts`":`"$Ts`",`"type`":`"scan`",`"http_status`":$ScanStatus}"
 }

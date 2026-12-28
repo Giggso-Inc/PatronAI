@@ -1,0 +1,7 @@
+{
+  "sha256": {
+    "product_update_core.py": "a276ea63b5928c818841fa561ccdf80bfae078f4eddf2ed0cc3764cf2f178908",
+    "raven_ed25519.py": "7b924297c649d11e80a666fc1ee93cfc9cc06387971b2c36092044bcbb85b546"
+  },
+  "version": 1
+}

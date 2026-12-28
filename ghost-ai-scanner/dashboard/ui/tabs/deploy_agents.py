@@ -1,7 +1,7 @@
 # =============================================================
 # FILE: dashboard/ui/tabs/deploy_agents.py
-# VERSION: 1.3.0
-# UPDATED: 2026-04-20
+# VERSION: 1.4.0
+# UPDATED: 2026-12-28
 # OWNER: Giggso Inc
 # PURPOSE: Streamlit admin tab for generating OTP-locked agent
 #          installer packages. Shows live status table from S3.
@@ -12,6 +12,7 @@
 #   v1.0.0  2026-04-19  Initial — agent delivery system
 #   v1.1.0  2026-04-19  S3 prefix update — paths now via AgentStore constant
 #   v1.3.0  2026-04-20  authorized_domains field in generate form (per-user whitelist)
+#   v1.4.0  2026-12-28  Publish button disabled in signed mode (PATRONAI_SIGNED_MODE).
 # =============================================================
 
 import os
@@ -226,7 +227,11 @@ def _render_auto_update_section() -> None:
                 st.error("Failed to save auto-update setting.")
 
     with c2:
-        if st.button("Publish current agent scripts as latest version"):
+        # Signed mode (auto-update Phase 7): releases come only from the Raven Hub, so publishing
+        # here is refused; build_and_publish() refuses too, for the CLI and any other caller.
+        from build_agent_update_bundle import signed_mode
+        signed = signed_mode()
+        if st.button("Publish current agent scripts as latest version", disabled=signed):
             from build_agent_update_bundle import build_and_publish
             with st.spinner("Building and publishing update bundle..."):
                 result = build_and_publish(store)
@@ -235,6 +240,9 @@ def _render_auto_update_section() -> None:
                 st.rerun()
             else:
                 st.error(f"Publish failed: {result['error']}")
+        if signed:
+            st.caption("Signed mode is on: agent releases come from the Raven Hub, signed by CI, and "
+                       "can't be published from here.")
 
         if st.button("Publish common installer bundle (catalog)"):
             from build_agent_installer_bundle import build_and_publish as build_installer_bundle

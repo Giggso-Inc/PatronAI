@@ -1,7 +1,7 @@
 # =============================================================
 # FILE: api.py
-# VERSION: 2.1.0
-# UPDATED: 2026-07-21
+# VERSION: 2.2.0
+# UPDATED: 2026-12-28
 # OWNER: Giggso Inc
 # PURPOSE: Standalone REST API for querying Deploy Agents data
 #          and AI-governance posture scoring.
@@ -9,9 +9,17 @@
 #          GET  /agent/report      — User Risk Report (R3) PDF or HTML.
 #          GET  /agent/url-refresh/{token} — re-mint presigned agent URLs;
 #                                     no API key, token is the credential.
+#          GET  /agent/update-check, POST /agent/update-report — the signed
+#                                     updater's relay to the Raven Hub
+#                                     (routers/agent_update.py); no API key,
+#                                     the install token in a header is the
+#                                     credential.
 #          GET  /score             — 7-component posture score for one developer.
 #          GET  /score/fleet       — Fleet roll-up: % FAIR, weakest-link, hygiene.
 # AUDIT LOG:
+#   v2.2.0  2026-12-28  /agent/update-check and /agent/update-report
+#                       (routers/agent_update.py) — auto-update Phase 7,
+#                       Odoo task 20138: relay to the Raven Hub.
 #   v2.1.0  2026-07-21  /agent/url-refresh/{token} — fallback for the heartbeat
 #                       script when urls_refresh_url.txt (itself a presigned
 #                       URL, same 7-day TTL, no auto-renewal) expires. RCA:
@@ -69,6 +77,7 @@ from routers.raven_enterprise_projects import router as raven_enterprise_project
 from routers.raven_enterprise_users import router as raven_enterprise_users_router
 from routers.raven_enterprise_mcp_flags import router as raven_enterprise_mcp_flags_router
 from routers.raven_enterprise_bootstrap import router as raven_enterprise_bootstrap_router
+from routers.agent_update import router as agent_update_router
 
 _log = logging.getLogger("patronai.api")
 
@@ -203,6 +212,8 @@ app.include_router(
     prefix="/raven-enterprise",
     tags=["raven-enterprise-bootstrap"],
 )
+# The signed updater's update check and report (no API key: the install token is the credential).
+app.include_router(agent_update_router, tags=["agent-update"])
 
 
 # review-pr C1: these two used to read MARAUDER_SCAN_BUCKET unconditionally,

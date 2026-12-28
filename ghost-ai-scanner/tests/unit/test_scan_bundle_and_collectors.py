@@ -381,12 +381,17 @@ def test_history_locked_by_a_running_browser_is_not_a_permission_gap(fake_home):
 # ── updater: the failing probe is named in the log ──────────────────────────
 
 def test_updater_logs_which_scan_probe_failed():
+    # Since 2.3.0 the probes are patronai_update.py's smoke-scan, shared by both
+    # scripts (auto-update Phase 7 slice 5); the scripts log the name it gives.
+    # tests/unit/test_patronai_update_helper.py runs each probe.
     ps1 = (FRAGS / "apply_update.ps1").read_text(encoding="utf-8")
     sh  = (FRAGS / "apply_update.sh").read_text(encoding="utf-8")
-    for reason in ("placeholder_left", "embedded_python_invalid"):
-        assert reason in ps1 and reason in sh
+    helper = (FRAGS / "patronai_update.py").read_text(encoding="utf-8")
+    for reason in ("placeholder_left", "embedded_python_invalid", "embedded_python_not_found"):
+        assert f'"reason": "{reason}"' in helper
+    assert "smoke-scan" in ps1 and "smoke-scan" in sh
     assert "python3_not_on_path" in sh and "python_not_on_path" in ps1
-    assert '"reason":\\"$SCAN_FAIL' in sh or '\\"reason\\":\\"$SCAN_FAIL' in sh
+    assert '_log scan_smoke_failed to "$TARGET_VERSION" reason "$SCAN_FAIL"' in sh
     assert "reason = $ScanFail" in ps1
 
 

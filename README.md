@@ -222,13 +222,19 @@ bash teardown.sh
 | `INCLUDE_CLASSIFIER` | No | `0` | `1` bakes LFM2.5-1.2B-Thinking GGUF (~750 MB) into the image |
 | `LLM_PROVIDER` | No | `openai_compat` | LLM backend for AI chat: `openai_compat` or `anthropic` |
 | `LLM_BASE_URL` | No | `http://localhost:8080` | Base URL for OpenAI-compatible LLM endpoint |
+| `RAVEN_HUB_BASE_URL` | No | — | The Raven Hub's root (`https://<hub>`), for agent updates. Standalone installs set this one |
+| `RAVEN_HUB_URL` | No | — | Set only by a Raven-bundled install's setup. Never set it on a standalone install: it adds `/patronai` to every agent link |
+| `RAVEN_SERVER_TOKEN` | No | — | The Hub's server token for this org's PatronAI. Turns on the agent update relay. Never logged |
+| `PATRONAI_SIGNED_MODE` | No | unset | `signed` makes agent publishing refuse, as releases then come only from the Hub. Leave unset until the bootstrap release |
 
 > **Bucket variable:** `PATRONAI_BUCKET` is the canonical name going forward.
 > `MARAUDER_SCAN_BUCKET` is accepted as a backward-compatible alias (existing
 > deployments do not need to change). Both are passed through `docker-compose.yml`.
 
 All settings are also writable from the Streamlit **Settings** tab. Values persist
-to `s3://{bucket}/config/settings.json` and apply within one scan cycle.
+to `s3://{bucket}/config/settings.json` and apply within one scan cycle. The last
+four are the exception: they are read from `.env` only, and take effect when the
+container is recreated (`docker compose up -d --force-recreate scanner`).
 
 ---
 
@@ -314,6 +320,41 @@ bash ~/.patronai/diagnose.sh      # macOS / Linux
 powershell -File ~/.patronai/diagnose.ps1   # Windows
 ```
 
+### Agent updates
+
+Agents installed from this build update themselves every hour with `apply_update.sh`
+(`apply_update.ps1` on Windows), and take only releases signed by Giggso and offered
+by your Raven Hub:
+
+1. The agent asks this server's `GET /agent/update-check` with `api=1`, its install
+   token in the `X-PatronAI-Token` header. The server relays the question to the Hub
+   (`RAVEN_HUB_BASE_URL`, `RAVEN_SERVER_TOKEN`) and answers with the Hub's decision
+   and 15-minute links in this bucket. Without those settings it answers
+   `relay: not_configured`, and the agent installs nothing.
+2. The agent checks the signed `release.json` against its own key file, the bundle's
+   size and SHA-256, the build and its blocked releases, and waits for the update
+   window set on the Hub.
+3. It backs up its scripts and switches them, the updater included. If the new
+   updater doesn't run, a heartbeat isn't accepted or the scan script is incomplete,
+   it puts the backup back and blocks that release on the machine.
+4. For 24 hours the release is in probation: it passes with 12 accepted heartbeats
+   and one scan, and an hour of refused heartbeats rolls it back.
+5. Each result (`switched`, `failed`, `rolled_back`) goes to the Hub through
+   `POST /agent/update-report`.
+
+Its files are in `~/.patronai/` (`%USERPROFILE%\.patronai\` on Windows): `device_id`,
+`trusted_keys.json`, `update-state.json`, `update-journal.json` (only during a switch)
+and `update-reports.json` (results not yet relayed). `agent.log` gets `update_success`,
+`update_failed` and `update_rolled_back` lines. An hour with no offer writes nothing:
+the server's `agent_update_relay` log line says why.
+
+Agents installed before this build keep today's updater until the bootstrap release.
+With `PATRONAI_SIGNED_MODE=signed` the publish button and
+`scripts/build_agent_update_bundle.py` refuse; `--out-dir <dir>` builds the two
+bundles for signing without uploading them. Setting up the relay, its `relay` codes
+and backing out: raven-enterprise's `docs/ops/agent-auto-update-runbook.md`,
+sections 10.5 and 10.9.
+
 ---
 
 ## S3 Bucket Structure
@@ -328,6 +369,7 @@ s3://{bucket}/
 │   ├── unauthorized_code_custom.csv code-layer customer additions
 │   └── HOOK_AGENTS/
 │       ├── catalog.json             index of all provisioned agents
+│       ├── _updates/agent-releases/{release}/   signed releases the Raven Hub mirrors
 │       └── {token}/
 │           ├── meta.json            recipient metadata + expiry
 │           ├── setup_agent.sh       macOS/Linux installer
@@ -460,6 +502,7 @@ patronai/
     ├── src/                                  # business logic
     │   ├── bootstrap.py                      # validate_env, build_store, load_settings
     │   ├── threads.py                        # scanner_loop, alerter_backlog, url_refresh_loop, streamlit_proc
+    │   ├── agent_update_relay.py             # agents' signed-update check and report, relayed to the Raven Hub
     │   ├── code_analyser.py                  # AMBIGUOUS-snippet classifier (llama-cli subprocess)
     │   ├── code_fallback.py                  # regex fallback when classifier is offline
     │   ├── rule_health.py                    # validate merged rule counts
@@ -526,7 +569,10 @@ patronai/
     │   └── …
     │
     ├── config/                               # default rules + provider lists (CSV / YAML)
+    ├── routers/agent_update.py               # GET /agent/update-check, POST /agent/update-report
     ├── agent/                                # hook-agent fragment templates (sh + ps1)
+    │   └── install/                          # apply_update.{sh,ps1}, patronai_update.py, product_update_core.py,
+    │                                         #   raven_ed25519.py + PINS.json (Raven's copies), agent-trusted-keys.json
     ├── grafana/ · nginx/                     # provisioning + reverse-proxy
     ├── tests/                                # 397 unit tests + integration suite
     └── docs/                                 # active product docs (HTML + MD)

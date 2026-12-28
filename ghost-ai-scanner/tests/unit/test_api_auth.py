@@ -32,6 +32,8 @@ import api as api_module   # noqa: E402 — must follow the sys.path/env setup a
 # assertion.
 PUBLIC_ROUTES = {
     ("/agent/url-refresh/{token}", "GET"),  # the token itself is the credential
+    ("/agent/update-check", "GET"),          # install token in X-PatronAI-Token (auto-update Phase 7)
+    ("/agent/update-report", "POST"),        # same
     ("/healthz", "GET"),
 }
 

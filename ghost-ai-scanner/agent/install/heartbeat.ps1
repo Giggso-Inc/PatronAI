@@ -108,7 +108,8 @@ try {
 } catch {
     if ($_.Exception.Response) { $HttpStatus = [int]$_.Exception.Response.StatusCode }
 }
-$Ts = (Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ")
+# UTC, as the Z says (it was local time): the updater's probation compares these with its own UTC times.
+$Ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 "{`"ts`":`"$Ts`",`"type`":`"heartbeat`",`"http_status`":$HttpStatus}" | Add-Content -Path $Log
 
 # Step 0.1 — hook coverage backstop. Walk every .git under USERPROFILE
