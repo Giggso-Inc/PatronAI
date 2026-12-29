@@ -50,13 +50,20 @@ class BaseStore:
     def _get(self, key: str) -> bytes:
         """Fetch raw bytes. Returns empty bytes if key not found."""
         try:
+            return self._get_strict(key)
+        except Exception as e:
+            log.error(f"object get failed [{key}]: {e}")
+            return b""
+
+    def _get_strict(self, key: str) -> bytes:
+        """Like _get, but a storage error raises, so it can't be taken for a missing object."""
+        try:
             return self._store.get(self.bucket, key)
         except Exception as e:
             msg = str(e).lower()
             if any(t in msg for t in ("nosuchkey", "not found", "404", "blobnotfound", "404")):
                 return b""
-            log.error(f"object get failed [{key}]: {e}")
-            return b""
+            raise
 
     def _put(
         self,
@@ -83,6 +90,15 @@ class BaseStore:
             return True
         except Exception as e:
             log.error(f"object put failed [{key}]: {e}")
+            return False
+
+    def _put_if_absent(self, key: str, body: bytes, content_type: str = "application/json") -> bool:
+        """Create an object that must not exist yet. True only when this call created it; False when
+        it already exists or on an error (logged). See ObjectStore.put_if_absent."""
+        try:
+            return self._store.put_if_absent(self.bucket, key, body, content_type=content_type)
+        except Exception as e:
+            log.error(f"object create failed [{key}]: {e}")
             return False
 
     def _exists(self, key: str) -> bool:

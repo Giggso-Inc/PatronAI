@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -130,3 +131,93 @@ def test_facade_put_get_list():
     assert listed["KeyCount"] == 1
     pages = list(fac.get_paginator("list_objects_v2").paginate(Bucket="b", Prefix="chat/"))
     assert pages[0]["Contents"][0]["Key"] == "chat/a.json"
+
+
+# ── create only if absent ────────────────────────────────────────────────────
+
+def _bare(cls, **attrs):
+    """A backend without its constructor (no credentials, no network)."""
+    store = cls.__new__(cls)
+    for name, value in attrs.items():
+        setattr(store, name, value)
+    return store
+
+
+def _s3_error(status, code):
+    from botocore.exceptions import ClientError
+    return ClientError({"Error": {"Code": code}, "ResponseMetadata": {"HTTPStatusCode": status}}, "PutObject")
+
+
+def test_s3_creates_with_if_none_match():
+    m = _load_mod()
+    client = MagicMock()
+    store = _bare(m.S3ObjectStore, _client=client)
+    assert store.put_if_absent("b", "k", b"{}") is True
+    client.put_object.assert_called_once_with(Bucket="b", Key="k", Body=b"{}", ContentType="application/json",
+                                              IfNoneMatch="*")
+
+
+@pytest.mark.parametrize("status, code", [(412, "PreconditionFailed"), (409, "ConditionalRequestConflict")])
+def test_s3_says_when_the_object_is_already_there(status, code):
+    m = _load_mod()
+    client = MagicMock()
+    client.put_object.side_effect = _s3_error(status, code)
+    assert _bare(m.S3ObjectStore, _client=client).put_if_absent("b", "k", b"{}") is False
+
+
+def test_s3_raises_any_other_problem():
+    from botocore.exceptions import ClientError
+    m = _load_mod()
+    client = MagicMock()
+    client.put_object.side_effect = _s3_error(403, "AccessDenied")
+    with pytest.raises(ClientError):
+        _bare(m.S3ObjectStore, _client=client).put_if_absent("b", "k", b"{}")
+
+
+def test_the_installed_botocore_accepts_if_none_match():
+    import boto3
+    client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="x", aws_secret_access_key="y")
+    assert "IfNoneMatch" in client.meta.service_model.operation_model("PutObject").input_shape.members
+
+
+def test_azure_creates_without_overwrite():
+    from azure.core.exceptions import ResourceExistsError
+    m = _load_mod()
+    service = MagicMock()
+    upload = service.get_blob_client.return_value.upload_blob
+    store = _bare(m.AzureObjectStore, service=service)
+    assert store.put_if_absent("b", "k", b"{}") is True
+    upload.assert_called_once_with(b"{}", overwrite=False)
+    upload.side_effect = ResourceExistsError("exists")
+    assert store.put_if_absent("b", "k", b"{}") is False
+
+
+def test_gcs_creates_with_generation_zero():
+    from google.api_core.exceptions import PreconditionFailed
+    m = _load_mod()
+    client = MagicMock()
+    upload = client.bucket.return_value.blob.return_value.upload_from_string
+    store = _bare(m.GcsObjectStore, client=client)
+    assert store.put_if_absent("b", "k", b"{}") is True
+    upload.assert_called_once_with(b"{}", content_type="application/json", if_generation_match=0)
+    upload.side_effect = PreconditionFailed("exists")
+    assert store.put_if_absent("b", "k", b"{}") is False
+
+
+def test_a_backend_without_a_conditional_create_checks_first():
+    m = _load_mod()
+
+    class Memory(m.ObjectStore):
+        def __init__(self):
+            self.objects = {}
+
+        def exists(self, bucket, key):
+            return key in self.objects
+
+        def _put(self, bucket, key, body, content_type="application/json"):
+            self.objects[key] = body
+
+    store = Memory()
+    assert store.put_if_absent("b", "k", b"1") is True
+    assert store.put_if_absent("b", "k", b"2") is False
+    assert store.objects == {"k": b"1"}

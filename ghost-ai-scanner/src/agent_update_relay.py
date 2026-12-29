@@ -1,7 +1,7 @@
 # =============================================================
 # FILE: src/agent_update_relay.py
-# VERSION: 1.0.0
-# UPDATED: 2026-12-28
+# VERSION: 1.0.1
+# UPDATED: 2026-12-29
 # OWNER: Giggso Inc
 # PURPOSE: Relay a PatronAI machine's signed-update check and its update
 #          results to the Raven Hub (auto-update Phase 7, slice 4; Odoo task
@@ -15,9 +15,12 @@
 #            config/HOOK_AGENTS/<token>/meta.json exists) names the person:
 #            meta.json's recipient_email is the Hub's `user`. The machine is
 #            the device_id its updater keeps in ~/.patronai/. The token is
-#            bound to the first device_id that uses it (written into
-#            meta.json), so a leaked token can't speak for other machines
-#            or report fake rollbacks toward the Hub's automatic halt.
+#            bound to the first device_id that uses it, so a leaked token
+#            can't speak for other machines or report fake rollbacks toward
+#            the Hub's automatic halt. The binding is its own object,
+#            config/HOOK_AGENTS/<token>/device.json, created only if absent:
+#            two first calls at once can't both win, and the other writers
+#            of meta.json (hub token link, authorized domains) can't undo it.
 #          - THE OFFER comes only from the Hub. This server turns the Hub's
 #            storage keys into 15-minute links in its own bucket, where the
 #            Hub mirrors signed PatronAI releases, and never passes a key
@@ -37,6 +40,7 @@
 #   RAVEN_SERVER_TOKEN  the Hub's server token for this org's PatronAI
 # AUDIT LOG:
 #   v1.0.0  2026-12-28  Initial — update check and report relay.
+#   v1.0.1  2026-12-29  The binding is claimed in device.json, not written into meta.json (PR #117 review).
 # =============================================================
 from __future__ import annotations
 
@@ -130,22 +134,44 @@ def read_meta(store, token: str) -> Optional[dict]:
     return meta if isinstance(meta, dict) else None
 
 
-def _bind(store, token: str, meta: dict, device_id: str) -> None:
-    """The token speaks for one machine: the first device_id that uses it (S4-2)."""
-    bound = meta.get("device_id")
-    if bound:
-        if canonical_device_id(bound) != device_id:
-            raise RelayProblem("device_mismatch")
-        return
-    meta["device_id"] = device_id
-    meta["device_bound_at"] = datetime.now(timezone.utc).isoformat()
+def _binding_key(token: str) -> str:
+    return f"{HOOK_AGENTS_PREFIX}/{token}/device.json"
+
+
+def bound_device(store, token: str) -> Optional[str]:
+    """The device_id this token is bound to, or None when no device has claimed it. A binding that
+    can't be read is a refusal, never "unbound"."""
     try:
-        written = store._put(_meta_key(token), json.dumps(meta).encode(), "application/json")
-    except Exception:  # noqa: BLE001 — a storage error is a refusal, retried at the next check
-        written = False
-    if not written:
+        raw = store._get_strict(_binding_key(token))
+        binding = json.loads(raw) if raw else None
+    except Exception as exc:  # noqa: BLE001 — a storage error or a damaged object
+        log.warning("agent_update_relay token=%s... binding unreadable: %s", token[:8], type(exc).__name__)
+        raise RelayProblem("bind_failed") from exc
+    if binding is None and not raw:
+        return None
+    device_id = canonical_device_id(binding.get("device_id")) if isinstance(binding, dict) else None
+    if device_id is None:
         raise RelayProblem("bind_failed")
-    log.info("agent_update_relay token=%s... bound to device_id=%s", token[:8], device_id)
+    return device_id
+
+
+def _bind(store, token: str, device_id: str) -> None:
+    """The token speaks for one machine: the first device_id that uses it (S4-2). The binding is
+    created only if absent and then read back, so the object that is there decides, not this call."""
+    bound = bound_device(store, token)
+    if bound is None:
+        binding = {"device_id": device_id, "bound_at": datetime.now(timezone.utc).isoformat()}
+        try:
+            created = store._put_if_absent(_binding_key(token), json.dumps(binding).encode(), "application/json")
+        except Exception:  # noqa: BLE001 — a storage error is a refusal, retried at the next check
+            created = False
+        bound = bound_device(store, token)
+        if bound is None:
+            raise RelayProblem("bind_failed")
+        if created and bound == device_id:
+            log.info("agent_update_relay token=%s... bound to device_id=%s", token[:8], device_id)
+    if bound != device_id:
+        raise RelayProblem("device_mismatch")
 
 
 def _throttle(token: str, now: Optional[float] = None) -> None:
@@ -326,7 +352,7 @@ def check(store, token: str, meta: dict, *, device_id: Any, version: Any, build:
     try:
         if canonical is None:
             raise RelayProblem("bad_device_id")
-        _bind(store, token, meta, canonical)
+        _bind(store, token, canonical)
         _throttle(token)
         hub, server_token = _hub_settings()
         user = _email(meta)
@@ -375,7 +401,7 @@ def report(store, token: str, meta: dict, *, device_id: Any, last_update: dict[s
     try:
         if canonical is None:
             raise RelayProblem("bad_device_id")
-        _bind(store, token, meta, canonical)
+        _bind(store, token, canonical)
         hub, server_token = _hub_settings()
         user = _email(meta)
         _post(hub, server_token, REPORT_PATH,

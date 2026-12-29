@@ -372,6 +372,7 @@ s3://{bucket}/
 │       ├── _updates/agent-releases/{release}/   signed releases the Raven Hub mirrors
 │       └── {token}/
 │           ├── meta.json            recipient metadata + expiry
+│           ├── device.json          the machine this token is bound to (signed updates)
 │           ├── setup_agent.sh       macOS/Linux installer
 │           ├── setup_agent.ps1      Windows installer
 │           └── status.json          install status (PENDING → INSTALLED)

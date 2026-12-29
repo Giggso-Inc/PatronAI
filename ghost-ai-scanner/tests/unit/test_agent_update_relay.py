@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -41,6 +42,7 @@ EMAIL = "priya@acme.com"
 RELEASE = "patronai-2027.01.1"
 FOLDER = f"config/HOOK_AGENTS/_updates/agent-releases/{RELEASE}/"
 META_KEY = f"config/HOOK_AGENTS/{TOKEN}/meta.json"
+DEVICE_KEY = f"config/HOOK_AGENTS/{TOKEN}/device.json"
 HEADERS = {"X-PatronAI-Token": TOKEN}
 QUERY = {"api": "1", "device_id": DEVICE, "current_version": "2.2.4", "release": "patronai-2026.12.1",
          "os": "linux"}
@@ -74,17 +76,34 @@ class FakeStore:
         self.links: dict[str, str] = {}
         self.signed: list[tuple[str, int]] = []
         self.put_ok = True
+        self.lock = threading.Lock()
+        self.unreadable = set()
+        self.before_create = None  # runs between the binding's read and its create
         self.sign_error = False
 
     def _get(self, key):
         self.gets.append(key)
         return self.objects.get(key, b"")
 
+    def _get_strict(self, key):
+        if key in self.unreadable:
+            raise OSError("storage is down")
+        return self._get(key)
+
     def _put(self, key, body, content_type="application/json"):
         if not self.put_ok:
             return False
         self.objects[key] = body
         return True
+
+    def _put_if_absent(self, key, body, content_type="application/json"):
+        if self.before_create is not None:
+            self.before_create()
+        with self.lock:
+            if not self.put_ok or key in self.objects:
+                return False
+            self.objects[key] = body
+            return True
 
     def _sign_get(self, key, ttl):
         if self.sign_error:
@@ -96,6 +115,10 @@ class FakeStore:
 
     def meta(self, token=TOKEN):
         raw = self.objects.get(f"config/HOOK_AGENTS/{token}/meta.json")
+        return json.loads(raw) if raw else None
+
+    def binding(self, token=TOKEN):
+        raw = self.objects.get(f"config/HOOK_AGENTS/{token}/device.json")
         return json.loads(raw) if raw else None
 
 
@@ -427,14 +450,14 @@ def test_a_signing_error_is_link_failed(server):
 
 # ── binding (S4-2) ───────────────────────────────────────────────────────────
 
-def test_the_first_device_binds_the_token_and_keeps_meta(server):
+def test_the_first_device_binds_the_token_and_leaves_meta_alone(server):
     server.add_token(TOKEN, {"recipient_email": EMAIL, "os_type": "linux", "authorized_domains": ["a.com"],
                              "raven_hub_token_id": "hub-1"})
+    before = server.store.objects[META_KEY]
     assert server.check().json()["relay"] == "ok"
-    meta = server.store.meta()
-    assert meta["device_id"] == DEVICE and meta["device_bound_at"]
-    assert meta["authorized_domains"] == ["a.com"] and meta["raven_hub_token_id"] == "hub-1"
-    assert meta["recipient_email"] == EMAIL and meta["token"] == TOKEN
+    binding = server.store.binding()
+    assert set(binding) == {"device_id", "bound_at"} and binding["device_id"] == DEVICE and binding["bound_at"]
+    assert server.store.objects[META_KEY] == before
 
 
 def test_another_device_on_a_bound_token_is_refused(server):
@@ -442,7 +465,7 @@ def test_another_device_on_a_bound_token_is_refused(server):
     relay._last_check.clear()
     server.calls.clear()
     _problem(server.check(device_id=OTHER_DEVICE), "device_mismatch")
-    assert server.calls == [] and server.store.meta()["device_id"] == DEVICE
+    assert server.calls == [] and server.store.binding()["device_id"] == DEVICE
     resp = server.report(body={"api": 1, "device_id": OTHER_DEVICE,
                                "last_update": {"status": "rolled_back", "release": RELEASE, "reason": "health:x"}})
     assert resp.json() == {"api": 1, "relayed": False, "reason": "device_mismatch"} and server.calls == []
@@ -463,7 +486,59 @@ def test_a_bind_that_cant_be_written_is_refused(server):
 
 def test_a_report_binds_too(server):
     assert server.report().json()["relayed"] is True
-    assert server.store.meta()["device_id"] == DEVICE
+    assert server.store.binding()["device_id"] == DEVICE
+
+
+def test_a_first_call_that_loses_the_race_is_refused(server):
+    """PR #117 review: both devices read "unbound", then the other one binds first."""
+    server.store.before_create = lambda: server.store.objects.setdefault(
+        DEVICE_KEY, json.dumps({"device_id": OTHER_DEVICE}).encode())
+    _problem(server.check(), "device_mismatch")
+    assert server.calls == [] and server.store.binding()["device_id"] == OTHER_DEVICE
+
+
+def test_two_first_calls_at_once_bind_only_one_device(server):
+    barrier = threading.Barrier(2, timeout=10)
+    server.store.before_create = barrier.wait  # both have read "unbound" before either creates
+    outcome = {}
+
+    def first_call(device_id):
+        try:
+            relay._bind(server.store, TOKEN, device_id)
+            outcome[device_id] = "bound"
+        except relay.RelayProblem as problem:
+            outcome[device_id] = problem.code
+
+    threads = [threading.Thread(target=first_call, args=(d,)) for d in (DEVICE, OTHER_DEVICE)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert sorted(outcome.values()) == ["bound", "device_mismatch"]
+    assert outcome[server.store.binding()["device_id"]] == "bound"
+
+
+def test_a_backend_that_overwrites_still_leaves_one_device_bound(server):
+    """OCI: no conditional create, so the other device's write can land last. The read-back decides."""
+    def overwritten(key, body, content_type="application/json"):
+        server.store.objects[key] = json.dumps({"device_id": OTHER_DEVICE}).encode()
+        return True
+    server.store._put_if_absent = overwritten
+    _problem(server.check(), "device_mismatch")
+    assert server.calls == []
+
+
+def test_a_storage_error_is_not_taken_for_an_unbound_token(server):
+    server.store.unreadable.add(DEVICE_KEY)
+    _problem(server.check(), "bind_failed")
+    assert server.calls == [] and DEVICE_KEY not in server.store.objects
+
+
+@pytest.mark.parametrize("content", [b"not json", b"null", b"[]", b"{}", b'{"device_id": "laptop-1"}'])
+def test_an_unreadable_binding_is_refused_and_kept(server, content):
+    server.store.objects[DEVICE_KEY] = content
+    _problem(server.check(), "bind_failed")
+    assert server.calls == [] and server.store.objects[DEVICE_KEY] == content
 
 
 # ── throttle (S4-3) ──────────────────────────────────────────────────────────
