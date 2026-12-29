@@ -327,10 +327,11 @@ HB_EOF
 chmod +x "$HEARTBEAT_SCRIPT"
 
 # ── Write self-update script ──────────────────────────────────
-# Runs hourly, separate from the 5-min heartbeat above that only NOTICES an
-# update (writes pending_update.json) - applying it is a separate, lower-
-# frequency task so a scheduled heartbeat run can never read this same
-# heartbeat.sh half-replaced out from under itself. Source lives at
+# Runs hourly, separate from the 5-min heartbeat above, so a scheduled
+# heartbeat run can never read this same heartbeat.sh half-replaced out from
+# under itself. Since 2.3.0 it asks this customer's PatronAI server for a
+# signed release and ignores pending_update.json, which only older updaters
+# read. Source lives at
 # agent/install/apply_update.sh and is inlined verbatim at render time -
 # same pattern as diagnose.sh below.
 APPLY_UPDATE_SCRIPT="$AGENT_DIR/apply_update.sh"
@@ -338,6 +339,34 @@ cat > "$APPLY_UPDATE_SCRIPT" << 'APPLY_UPDATE_EOF'
 {{INLINE_APPLY_UPDATE_SH}}
 APPLY_UPDATE_EOF
 chmod +x "$APPLY_UPDATE_SCRIPT"
+
+# ── The signed updater's own files (auto-update Phase 7, Odoo task 20138) ──
+# apply_update.sh takes only releases signed by Giggso's release keys, through
+# this customer's PatronAI server: it needs these three files beside it, and
+# every signed bundle carries them, so later updates replace them too. Then
+# the trusted keys are merged into ~/.patronai/trusted_keys.json (a key is
+# never removed) and this machine's random device ID is made, once.
+# Best-effort, like the rest of this bookkeeping: without them apply_update.sh
+# logs updater_files_missing and changes nothing.
+cat > "$AGENT_DIR/patronai_update.py" << 'PATRONAI_UPDATE_EOF'
+{{INLINE_PATRONAI_UPDATE_PY}}
+PATRONAI_UPDATE_EOF
+cat > "$AGENT_DIR/product_update_core.py" << 'PRODUCT_UPDATE_CORE_EOF'
+{{INLINE_PRODUCT_UPDATE_CORE_PY}}
+PRODUCT_UPDATE_CORE_EOF
+cat > "$AGENT_DIR/raven_ed25519.py" << 'RAVEN_ED25519_EOF'
+{{INLINE_RAVEN_ED25519_PY}}
+RAVEN_ED25519_EOF
+chmod 644 "$AGENT_DIR/patronai_update.py" "$AGENT_DIR/product_update_core.py" "$AGENT_DIR/raven_ed25519.py"
+_INCOMING_KEYS="$AGENT_DIR/.agent-trusted-keys.incoming.json"
+cat > "$_INCOMING_KEYS" << 'AGENT_TRUSTED_KEYS_EOF'
+{{INLINE_AGENT_TRUSTED_KEYS_JSON}}
+AGENT_TRUSTED_KEYS_EOF
+python3 "$AGENT_DIR/product_update_core.py" merge-keys --incoming "$_INCOMING_KEYS" \
+  --state-dir "$AGENT_DIR" --product patronai >/dev/null 2>&1 || true
+python3 "$AGENT_DIR/product_update_core.py" device-id --state-dir "$AGENT_DIR" --product patronai \
+  >/dev/null 2>&1 || true
+rm -f "$_INCOMING_KEYS"
 
 # ── Write log-rotation script (drops heartbeat entries older than 24 h) ──
 # Runs every 30 min alongside the scan. Pure stdlib — no third-party deps.

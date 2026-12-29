@@ -1,7 +1,7 @@
 # =============================================================
 # FILE: src/threads.py
-# VERSION: 1.1.0
-# UPDATED: 2026-04-25
+# VERSION: 1.2.0
+# UPDATED: 2026-12-29
 # OWNER: Giggso Inc (Ravi Venugopal)
 # PURPOSE: Daemon thread targets for main.py.
 #          scanner_loop      — ingest, summarize, alert every N seconds.
@@ -9,10 +9,14 @@
 #          streamlit_proc    — Streamlit subprocess on port 8501.
 #          url_refresh_loop  — daily re-mint of agent presigned URLs;
 #                              fixes the 7-day silent cliff (Step 0).
+#          old_path_watch_loop — re-mint every urls.json when the Raven
+#                              Hub's old-path state changes (auto-update
+#                              Phase 8).
 # DEPENDS: ingestor, summarizer, alerter, agent_url_refresh, subprocess
 # AUDIT LOG:
 #   v1.0.0  2026-04-18  Initial.
 #   v1.1.0  2026-04-25  Step 0 — url_refresh_loop wrapper.
+#   v1.2.0  2026-12-29  old_path_watch_loop wrapper (auto-update Phase 8).
 # =============================================================
 
 import os
@@ -95,6 +99,12 @@ def alerter_backlog(store, resolver, settings: dict, stop: threading.Event):
 def url_refresh_loop(store, stop: threading.Event):
     """Daily presigned-URL re-mint for every active hook agent (Step 0)."""
     from agent_url_refresh import url_refresh_loop as _loop
+    _loop(store, stop)
+
+
+def old_path_watch_loop(store, stop: threading.Event):
+    """Re-mint every agent's urls.json when the Raven Hub's old-path state changes (auto-update Phase 8)."""
+    from agent_url_refresh import old_path_watch_loop as _loop
     _loop(store, stop)
 
 

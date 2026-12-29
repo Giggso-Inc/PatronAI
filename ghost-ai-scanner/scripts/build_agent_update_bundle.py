@@ -1,6 +1,6 @@
 # =============================================================
 # FILE: scripts/build_agent_update_bundle.py
-# VERSION: 1.0.0
+# VERSION: 1.2.1
 # OWNER: Giggso Inc
 # PURPOSE: Package the generic, per-device agent scripts (heartbeat/scan/
 #          hook_chain/pre_commit_hook/diagnose) into a versioned zip for
@@ -17,6 +17,28 @@
 #
 #          Callable from Streamlit (the "Publish current agent scripts as
 #          latest version" button on the Deploy Agents tab) or the CLI.
+#
+#          SIGNED MODE (auto-update Phase 7, Odoo task 20138, TDD revision 4
+#          E7, decision D10): with PATRONAI_SIGNED_MODE=signed, releases come
+#          only from the Raven Hub, signed by CI, and this refuses before
+#          building or uploading anything - so the button and the CLI both
+#          refuse. Unset, empty or "legacy" is legacy; any other value counts
+#          as signed, so a typo can't reopen unsigned publishing.
+#
+#          THE UPDATER SHIPS IN THE BUNDLE (auto-update Phase 7 slice 5, S5-1):
+#          each zip also carries apply_update.*, patronai_update.py, the
+#          signed-release module and verifier and the trusted-key file, so the
+#          signed updater updates itself (G21). Today's apply_update.* copies
+#          only its five scripts and ignores the rest.
+#
+#          BUILD ONLY (S5-5): `--out-dir DIR` writes bundle-unix.zip and
+#          bundle-windows.zip into DIR and prints each name, size and SHA-256,
+#          uploading nothing - allowed in signed mode, so release engineering
+#          can host the zips for raven-enterprise's signing workflow.
+# AUDIT LOG:
+#   v1.1.0  2026-12-28  Signed mode refuses (PATRONAI_SIGNED_MODE).
+#   v1.2.0  2026-12-28  The updater ships in the bundle; --out-dir builds only.
+#   v1.2.1  2026-12-29  Refuses while agent-trusted-keys.json has no usable key (PR #117 review).
 # =============================================================
 from __future__ import annotations
 
@@ -32,6 +54,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 
+from release_keys import key_problem
 from scan_fragment_loader import load_scan_fragments
 
 log = logging.getLogger("marauder-scan.build_agent_update_bundle")
@@ -48,12 +71,27 @@ _UNRESOLVED_RE = re.compile(r"\{\{\s*[A-Z0-9_]+\s*\}\}")
 TEMPLATE_DIR = Path(__file__).parent.parent / "agent" / "install"
 AGENT_VERSION_FILE = Path(__file__).parent.parent / "agent" / "AGENT_VERSION"
 
-# Matches apply_update.ps1's $UpdatableFiles / apply_update.sh's
-# $UPDATABLE_FILES - keep these three lists in sync. agent_version.txt is
-# NOT included here: apply_update.* writes it itself once the rest of the
-# bundle is verified in place, it is never shipped IN the bundle.
-WINDOWS_FILES = ["heartbeat.ps1", "scan.ps1", "hook_chain.ps1", "pre_commit_hook.ps1", "diagnose.ps1"]
-UNIX_FILES    = ["heartbeat.sh",  "scan.sh",  "hook_chain.sh",  "pre_commit_hook.sh",  "diagnose.sh"]
+# Matches agent/install/patronai_update.py's SWITCHED lists plus the key file,
+# which the signed updater merges rather than switches (a test keeps them in
+# sync). agent_version.txt is NOT included here: apply_update.* writes it
+# itself once the rest of the bundle is verified in place, it is never shipped
+# IN the bundle.
+_UPDATER_FILES = ["patronai_update.py", "product_update_core.py", "raven_ed25519.py", "agent-trusted-keys.json"]
+WINDOWS_FILES = ["heartbeat.ps1", "scan.ps1", "hook_chain.ps1", "pre_commit_hook.ps1", "diagnose.ps1",
+                 "apply_update.ps1"] + _UPDATER_FILES
+UNIX_FILES    = ["heartbeat.sh",  "scan.sh",  "hook_chain.sh",  "pre_commit_hook.sh",  "diagnose.sh",
+                 "apply_update.sh"] + _UPDATER_FILES
+BUNDLES = {"bundle-unix.zip": UNIX_FILES, "bundle-windows.zip": WINDOWS_FILES}
+
+SIGNED_MODE_ENV = "PATRONAI_SIGNED_MODE"
+SIGNED_MODE_REFUSAL = ("Signed mode is on (PATRONAI_SIGNED_MODE): agent releases come only from the Raven Hub, "
+                       "signed by CI. Nothing was built or published.")
+
+
+def signed_mode() -> bool:
+    """True unless PATRONAI_SIGNED_MODE is unset, empty or "legacy" (an unknown value counts as signed)."""
+    value = (os.environ.get(SIGNED_MODE_ENV) or "").strip().lower()
+    return value not in ("", "legacy")
 
 
 def _build_zip(filenames: list[str]) -> bytes:
@@ -135,13 +173,20 @@ def build_and_publish(store, agent_version: Optional[str] = None) -> dict:
     had it off.
 
     Returns {"success": bool, "version": str, "error": str|None}.
+    In signed mode, refuses before building or uploading anything.
     """
+    if signed_mode():
+        log.warning("build_and_publish: refused, signed mode is on")
+        return {"success": False, "error": SIGNED_MODE_REFUSAL}
     version = agent_version or (
         AGENT_VERSION_FILE.read_text(encoding="utf-8").strip()
         if AGENT_VERSION_FILE.exists() else ""
     )
     if not version:
         return {"success": False, "error": "agent/AGENT_VERSION is empty or missing"}
+    problem = key_problem(TEMPLATE_DIR)
+    if problem:
+        return {"success": False, "error": problem}
 
     try:
         windows_zip = _build_zip(WINDOWS_FILES)
@@ -188,8 +233,37 @@ def build_and_publish(store, agent_version: Optional[str] = None) -> dict:
     return {"success": True, "version": version, "error": None}
 
 
+def build_bundles(out_dir: Path) -> list[dict]:
+    """Write both zips into out_dir and describe them; uploads nothing (S5-5). ValueError without a usable
+    release key."""
+    problem = key_problem(TEMPLATE_DIR)
+    if problem:
+        raise ValueError(problem)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    built = []
+    for name, files in BUNDLES.items():
+        data = _build_zip(files)
+        (out_dir / name).write_bytes(data)
+        built.append({"name": name, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+    return built
+
+
 if __name__ == "__main__":
     import sys
+    if len(sys.argv) == 3 and sys.argv[1] == "--out-dir":
+        try:
+            for entry in build_bundles(Path(sys.argv[2])):
+                print(f"{entry['name']} {entry['size']} {entry['sha256']}")
+        except (OSError, ValueError) as error:
+            print(f"FAILED: {error}", file=sys.stderr)
+            sys.exit(1)
+        sys.exit(0)
+    if len(sys.argv) > 1:
+        print("usage: build_agent_update_bundle.py [--out-dir DIR]", file=sys.stderr)
+        sys.exit(2)
+    if signed_mode():  # refuse before opening storage; build_and_publish() refuses too
+        print(f"FAILED: {SIGNED_MODE_REFUSAL}", file=sys.stderr)
+        sys.exit(1)
     sys.path.insert(0, str(Path(__file__).parent.parent))
     from src.store.agent_store import AgentStore
 

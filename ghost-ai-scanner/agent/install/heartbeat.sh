@@ -4,6 +4,25 @@ AGENT_DIR="$HOME/.patronai"
 LOG="$AGENT_DIR/agent.log"
 [ -f "$AGENT_DIR/config.json" ] || exit 0
 
+# 0. The bootstrap (auto-update Phase 8). Only while today's updater is installed: its apply_update.sh copies just
+# five scripts, but it unzips the whole bundle (which carries the new updater) and runs this heartbeat as its smoke
+# test before deleting it. So this step copies the new updater out of that bundle (bootstrap-stage), and a later
+# run puts it in place (bootstrap-install), once today's updater has finished and kept the update. Both are the
+# new updater's own patronai_update.py; whatever they print or fail at, the heartbeat goes on.
+if [ -f "$AGENT_DIR/apply_update.sh" ] && ! head -c 400 "$AGENT_DIR/apply_update.sh" 2>/dev/null \
+     | grep -q "Signed releases only" && command -v python3 >/dev/null 2>&1; then
+  for PA_BUNDLE in "${TMPDIR:-/tmp}"/patronai-update-extract-*; do
+    if [ -d "$PA_BUNDLE" ] && [ ! -L "$PA_BUNDLE" ] && [ -O "$PA_BUNDLE" ] && [ -f "$PA_BUNDLE/patronai_update.py" ]; then
+      python3 "$PA_BUNDLE/patronai_update.py" bootstrap-stage --bundle "$PA_BUNDLE" --state-dir "$AGENT_DIR" \
+        --os unix </dev/null >/dev/null 2>&1 || true
+    fi
+  done
+  if [ -f "$AGENT_DIR/_bootstrap_stage/patronai_update.py" ] && [ ! -L "$AGENT_DIR/_bootstrap_stage" ]; then
+    python3 "$AGENT_DIR/_bootstrap_stage/patronai_update.py" bootstrap-install --state-dir "$AGENT_DIR" \
+      --os unix </dev/null >/dev/null 2>&1 || true
+  fi
+fi
+
 # 1. Refresh URLs daily — best-effort. If urls.json reachable, overwrite local copies.
 REFRESH_URL=$(cat "$AGENT_DIR/urls_refresh_url" 2>/dev/null || echo "")
 if [ -n "$REFRESH_URL" ]; then

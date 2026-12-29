@@ -743,15 +743,40 @@ $HeartbeatScript = Join-Path $AgentDir "heartbeat.ps1"
     [System.Convert]::FromBase64String("{{INLINE_HEARTBEAT_PS1}}"))
 
 # ── Write self-update script ──────────────────────────────────
-# Runs hourly, separate from the 5-min heartbeat above that only NOTICES an
-# update (writes pending_update.json) - applying it is a separate, lower-
-# frequency task so a scheduled heartbeat run can never read this same
-# heartbeat.ps1 file half-replaced out from under itself. Source lives at
+# Runs hourly, separate from the 5-min heartbeat above, so a scheduled
+# heartbeat run can never read this same heartbeat.ps1 file half-replaced out from
+# under itself. Since 2.3.0 it asks this customer's PatronAI server for a
+# signed release and ignores pending_update.json, which only older updaters
+# read. Source lives at
 # agent/install/apply_update.ps1 and is inlined as base64 at render time -
 # same INLINE_*_PS1 pattern as diagnose.ps1 below.
 $ApplyUpdateScript = Join-Path $AgentDir "apply_update.ps1"
 [System.IO.File]::WriteAllBytes($ApplyUpdateScript,
     [System.Convert]::FromBase64String("{{INLINE_APPLY_UPDATE_PS1}}"))
+
+# -- The signed updater's own files (auto-update Phase 7, Odoo task 20138) --
+# apply_update.ps1 takes only releases signed by Giggso's release keys, through
+# this customer's PatronAI server: it needs these three files beside it, and
+# every signed bundle carries them, so later updates replace them too. Written
+# as their exact bytes (no BOM: the module reads JSON as plain UTF-8). Then the
+# trusted keys are merged into ~\.patronai\trusted_keys.json (a key is never
+# removed) and this machine's random device ID is made, once. Best-effort:
+# without them apply_update.ps1 logs updater_files_missing and changes nothing.
+$UpdaterCore = Join-Path $AgentDir "product_update_core.py"
+[System.IO.File]::WriteAllBytes((Join-Path $AgentDir "patronai_update.py"),
+    [System.Convert]::FromBase64String("{{INLINE_PATRONAI_UPDATE_PY_B64}}"))
+[System.IO.File]::WriteAllBytes($UpdaterCore,
+    [System.Convert]::FromBase64String("{{INLINE_PRODUCT_UPDATE_CORE_PY_B64}}"))
+[System.IO.File]::WriteAllBytes((Join-Path $AgentDir "raven_ed25519.py"),
+    [System.Convert]::FromBase64String("{{INLINE_RAVEN_ED25519_PY_B64}}"))
+$IncomingKeys = Join-Path $AgentDir ".agent-trusted-keys.incoming.json"
+[System.IO.File]::WriteAllBytes($IncomingKeys,
+    [System.Convert]::FromBase64String("{{INLINE_AGENT_TRUSTED_KEYS_JSON_B64}}"))
+try {
+    python $UpdaterCore merge-keys --incoming $IncomingKeys --state-dir $AgentDir --product patronai 2>$null | Out-Null
+    python $UpdaterCore device-id --state-dir $AgentDir --product patronai 2>$null | Out-Null
+} catch { }
+Remove-Item -Path $IncomingKeys -Force -ErrorAction SilentlyContinue
 
 # ── Write log-rotation script (drops heartbeat entries older than 24 h) ──
 # Pure Python stdlib -- no third-party deps. Source lives at
@@ -782,12 +807,14 @@ shell.Run cmd, 0, False
 '@ | Set-Content -Path $HiddenLauncher -Encoding ASCII
 
 # ── Register Task Scheduler tasks ────────────────────────────
-function Register-PatronAITask($TaskName, $ScriptPath, $IntervalMinutes, $Desc) {
+# $LimitMinutes: the update task gets 15 (S5-6): a switch downloads, checks and
+# runs the new heartbeat; one cut off is undone by its journal at the next run.
+function Register-PatronAITask($TaskName, $ScriptPath, $IntervalMinutes, $Desc, $LimitMinutes = 2) {
     $Action   = New-ScheduledTaskAction -Execute "wscript.exe" `
         -Argument "//B `"$HiddenLauncher`" `"$ScriptPath`""
     $Trigger  = New-ScheduledTaskTrigger -RepetitionInterval (New-TimeSpan -Minutes $IntervalMinutes) `
         -Once -At (Get-Date)
-    $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2) `
+    $Settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes $LimitMinutes) `
         -StartWhenAvailable -DontStopIfGoingOnBatteries -RunOnlyIfNetworkAvailable -Hidden
     try {
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
@@ -802,7 +829,7 @@ function Register-PatronAITask($TaskName, $ScriptPath, $IntervalMinutes, $Desc) 
 Register-PatronAITask "PatronAI-Heartbeat"   $HeartbeatScript   5  "PatronAI liveness heartbeat"
 Register-PatronAITask "PatronAI-Scan"        $ScanScript        30 "PatronAI endpoint scan (packages/processes/browser)"
 Register-PatronAITask "PatronAI-LogRotate"   $LogRotateScript   1440 "PatronAI agent log rotation (drops heartbeat entries older than 24h)"
-Register-PatronAITask "PatronAI-Update"      $ApplyUpdateScript 60 "PatronAI agent self-update"
+Register-PatronAITask "PatronAI-Update"      $ApplyUpdateScript 60 "PatronAI agent self-update" 15
 
 # Run first scan immediately in background. Fire-and-forget by design (no
 # -Wait -- the scan's own result surfaces later via its scheduled task).

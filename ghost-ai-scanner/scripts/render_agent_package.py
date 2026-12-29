@@ -1,7 +1,7 @@
 # =============================================================
 # FILE: scripts/render_agent_package.py
-# VERSION: 1.6.0
-# UPDATED: 2026-04-27
+# VERSION: 1.7.0
+# UPDATED: 2026-12-28
 # OWNER: Giggso Inc
 # PURPOSE: Main entry point for generating an agent delivery package.
 #          Orchestrates: OTP generation → template render → S3 upload
@@ -28,6 +28,13 @@
 #                       treats as a string terminator, corrupting the rest
 #                       of the parse. .sh stays plain utf-8 — a BOM there
 #                       would break shebang detection on Linux/Mac.
+#   v1.7.0  2026-12-28  The signed updater's files (patronai_update.py, the
+#                       module, the verifier, the trusted keys) as
+#                       INLINE_<NAME> (raw, for the sh template's quoted
+#                       heredocs) and INLINE_<NAME>_B64 (for the ps1 template)
+#                       - auto-update Phase 7 slice 5, Odoo task 20138.
+#   v1.7.1  2026-12-29  Refuses while agent-trusted-keys.json has no usable key:
+#                       that machine could never update (PR #117 review).
 # =============================================================
 
 import base64
@@ -36,6 +43,7 @@ import os
 from pathlib import Path
 
 from build_agent_artifacts import _build_macos_dmg, _build_windows_exe
+from release_keys          import key_problem
 from scan_fragment_loader  import load_scan_fragments
 from store.agent_store     import _hub_base_url
 
@@ -119,6 +127,9 @@ def render_agent_package(
         return {"success": False, "error": f"Template not found: {SH_TEMPLATE}"}
     if not PS1_TEMPLATE.exists():
         return {"success": False, "error": f"Template not found: {PS1_TEMPLATE}"}
+    problem = key_problem(TEMPLATE_DIR)
+    if problem:
+        return {"success": False, "error": problem}
 
     try:
         # otp_override lets a trusted caller (Raven Hub) mirror its own OTP
@@ -167,8 +178,9 @@ def render_agent_package(
             diag_ps1_path.read_text(encoding="utf-8")) if diag_ps1_path.exists() else ""
 
         # Self-update — same inline-at-render-time pattern as diagnose.*
-        # above. apply_update.* is generic (reads pending_update.json /
-        # config.json at runtime, bakes in no per-recipient secrets), so it
+        # above. apply_update.* is generic (reads config.json, hub_base_url
+        # and its update state at runtime, bakes in no per-recipient
+        # secrets), so it
         # is safe to inline verbatim rather than needing its own {{TOKEN}}-
         # style substitution pass.
         apply_update_sh_path  = TEMPLATE_DIR / "apply_update.sh"
@@ -176,6 +188,23 @@ def render_agent_package(
         inline_apply_update_sh  = apply_update_sh_path.read_text(encoding="utf-8")  if apply_update_sh_path.exists()  else ""
         inline_apply_update_ps1 = _b64_for_herestring_splice(
             apply_update_ps1_path.read_text(encoding="utf-8")) if apply_update_ps1_path.exists() else ""
+
+        # The signed updater's own files (auto-update Phase 7, slice 5), written
+        # beside apply_update.* byte for byte, so they match their pins: for
+        # the sh template's quoted heredocs, the text less one final newline
+        # (the heredoc adds it back); for the ps1 template's WriteAllBytes,
+        # base64 of the exact bytes - no BOM, unlike
+        # _b64_for_herestring_splice: the module reads JSON as plain UTF-8.
+        updater_inline: dict = {}
+        for key, name in (("PATRONAI_UPDATE_PY", "patronai_update.py"),
+                          ("PRODUCT_UPDATE_CORE_PY", "product_update_core.py"),
+                          ("RAVEN_ED25519_PY", "raven_ed25519.py"),
+                          ("AGENT_TRUSTED_KEYS_JSON", "agent-trusted-keys.json")):
+            source = TEMPLATE_DIR / name
+            raw = source.read_bytes() if source.exists() else b""
+            text = raw.decode("utf-8")
+            updater_inline[f"INLINE_{key}"] = text[:-1] if text.endswith("\n") else text
+            updater_inline[f"INLINE_{key}_B64"] = base64.b64encode(raw).decode("ascii")
 
         # The remaining per-device scripts (heartbeat/scan/hook_chain/
         # pre_commit_hook) are ALSO extracted to standalone files under
@@ -264,6 +293,7 @@ def render_agent_package(
             "INLINE_SCAN_SH":  inline_scan_sh,
             "INLINE_SCAN_PS1": inline_scan_ps1,
             "INLINE_LOG_ROTATE_PY": inline_log_rotate_py,
+            **updater_inline,
         }
         pre_sh = renderer.render(str(SH_TEMPLATE), placeholder_ctx)
 
@@ -318,6 +348,7 @@ def render_agent_package(
             "INLINE_SCAN_SH":  inline_scan_sh,
             "INLINE_SCAN_PS1": inline_scan_ps1,
             "INLINE_LOG_ROTATE_PY": inline_log_rotate_py,
+            **updater_inline,
         }
         sh_script  = renderer.render(str(SH_TEMPLATE),  final_ctx)
         ps1_script = renderer.render(str(PS1_TEMPLATE), final_ctx)

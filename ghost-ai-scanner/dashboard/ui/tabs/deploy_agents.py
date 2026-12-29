@@ -1,7 +1,7 @@
 # =============================================================
 # FILE: dashboard/ui/tabs/deploy_agents.py
-# VERSION: 1.3.0
-# UPDATED: 2026-04-20
+# VERSION: 1.5.0
+# UPDATED: 2026-12-29
 # OWNER: Giggso Inc
 # PURPOSE: Streamlit admin tab for generating OTP-locked agent
 #          installer packages. Shows live status table from S3.
@@ -12,6 +12,9 @@
 #   v1.0.0  2026-04-19  Initial — agent delivery system
 #   v1.1.0  2026-04-19  S3 prefix update — paths now via AgentStore constant
 #   v1.3.0  2026-04-20  authorized_domains field in generate form (per-user whitelist)
+#   v1.4.0  2026-12-28  Publish button disabled in signed mode (PATRONAI_SIGNED_MODE).
+#   v1.5.0  2026-12-29  With Raven Hub settings the Hub's update settings show read-only
+#                       and the org toggle is off-limits (auto-update Phase 8, D10).
 # =============================================================
 
 import os
@@ -207,17 +210,26 @@ def _render_auto_update_section() -> None:
 
     settings = store.get_update_settings()
     current_version = settings.get("latest_agent_version") or "(none published yet)"
+    # Auto-update Phase 8 (D10): with Raven Hub settings the Hub decides for every agent, so its
+    # settings show read-only here and this org's own toggle no longer drives anything.
+    import agent_update_relay
+    hub_managed = agent_update_relay.hub_configured()
 
     c1, c2 = st.columns([2, 1])
     with c1:
         st.markdown(f"Latest published version: **{current_version}**")
+        if hub_managed:
+            from ui.tabs.hub_update_settings import render as render_hub_settings
+            render_hub_settings(agent_update_relay.hub_settings())
         enabled = st.toggle(
             "Auto-update enabled for this org",
             value=bool(settings.get("auto_update_enabled")),
             key="auto_update_enabled_toggle",
-            help="Off = visibility only (devices log 'update available' but never apply it).",
+            disabled=hub_managed,
+            help=("Managed in the Raven Hub: this switch no longer changes anything." if hub_managed
+                  else "Off = visibility only (devices log 'update available' but never apply it)."),
         )
-        if enabled != bool(settings.get("auto_update_enabled")):
+        if not hub_managed and enabled != bool(settings.get("auto_update_enabled")):
             settings["auto_update_enabled"] = enabled
             if store.set_update_settings(settings):
                 st.success("Updated.")
@@ -226,7 +238,11 @@ def _render_auto_update_section() -> None:
                 st.error("Failed to save auto-update setting.")
 
     with c2:
-        if st.button("Publish current agent scripts as latest version"):
+        # Signed mode (auto-update Phase 7): releases come only from the Raven Hub, so publishing
+        # here is refused; build_and_publish() refuses too, for the CLI and any other caller.
+        from build_agent_update_bundle import signed_mode
+        signed = signed_mode()
+        if st.button("Publish current agent scripts as latest version", disabled=signed):
             from build_agent_update_bundle import build_and_publish
             with st.spinner("Building and publishing update bundle..."):
                 result = build_and_publish(store)
@@ -235,6 +251,9 @@ def _render_auto_update_section() -> None:
                 st.rerun()
             else:
                 st.error(f"Publish failed: {result['error']}")
+        if signed:
+            st.caption("Signed mode is on: agent releases come from the Raven Hub, signed by CI, and "
+                       "can't be published from here.")
 
         if st.button("Publish common installer bundle (catalog)"):
             from build_agent_installer_bundle import build_and_publish as build_installer_bundle

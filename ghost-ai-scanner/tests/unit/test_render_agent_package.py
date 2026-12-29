@@ -23,6 +23,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "scripts"
 from render_agent_package import render_agent_package
 
 
+@pytest.fixture(autouse=True)
+def _release_keys_are_there(monkeypatch):
+    """The shipped key file is empty until the key ceremony, and then nothing renders (test_release_keys.py)."""
+    monkeypatch.setattr("render_agent_package.key_problem", lambda _folder: None)
+
+
 # ── Fixtures ──────────────────────────────────────────────────
 
 def _make_store(token: str = "test-token-123") -> MagicMock:
@@ -484,3 +490,71 @@ def test_hub_base_url_adds_patronai_prefix_only_when_raven_bundled():
             os.environ.pop("RAVEN_HUB_URL", None)
         else:
             os.environ["RAVEN_HUB_URL"] = _prior_raven_hub_url
+
+
+# ── The signed updater's files (auto-update Phase 7 slice 5, Odoo task 20138) ──
+
+_UPDATER_FILES = ("patronai_update.py", "product_update_core.py", "raven_ed25519.py")
+
+
+def _rendered_installer(os_type: str, suffix: str) -> str:
+    store = _make_real_store()
+    result = render_agent_package(recipient_name="Updater Test", recipient_email="updater@example.com",
+                                  os_type=os_type, store=store, renderer=_real_agent_renderer, send_email=False)
+    assert result["success"] is True
+    key = next(k for k in store._put_calls if k.endswith(suffix))
+    return store._put_calls[key].decode("utf-8-sig")
+
+
+def test_sh_installer_writes_the_signed_updater_byte_for_byte(tmp_path):
+    """The block that writes the updater's files, run for real: each file
+    matches agent/install/ exactly (so the module still matches PINS.json),
+    the shipped keys are merged and the device ID is made."""
+    import hashlib
+    import shutil
+    import subprocess
+
+    if not shutil.which("bash"):
+        pytest.skip("needs bash")
+    rendered = _rendered_installer("mac", "setup_agent.sh")
+    start = rendered.index('cat > "$AGENT_DIR/patronai_update.py"')
+    end = rendered.index('rm -f "$_INCOMING_KEYS"', start)
+    block = rendered[start:end] + 'rm -f "$_INCOMING_KEYS"\n'
+    agent = tmp_path / ".patronai"
+    agent.mkdir()
+    done = subprocess.run(["bash", "-c", block], env={**os.environ, "AGENT_DIR": str(agent)},
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0, done.stderr
+    for name in _UPDATER_FILES:
+        assert (agent / name).read_bytes() == (TEMPLATE_DIR / name).read_bytes(), name
+    pins = (TEMPLATE_DIR / "PINS.json").read_text()
+    assert hashlib.sha256((agent / "product_update_core.py").read_bytes()).hexdigest() in pins
+    shipped = json.loads((TEMPLATE_DIR / "agent-trusted-keys.json").read_text())
+    if shipped["keys"]:
+        trusted = json.loads((agent / "trusted_keys.json").read_text())
+        assert {k["key_id"] for k in shipped["keys"]} <= {k["key_id"] for k in trusted["keys"]}
+    else:
+        # Until the key ceremony fills the shipped file (D7), merge-keys
+        # refuses it and the machine trusts no key: every offer is refused.
+        assert not (agent / "trusted_keys.json").exists()
+    assert len((agent / "device_id").read_text().strip()) >= 32
+    assert not (agent / ".agent-trusted-keys.incoming.json").exists()
+
+
+def test_sh_installer_keeps_the_updater_after_apply_update():
+    rendered = _rendered_installer("mac", "setup_agent.sh")
+    assert rendered.index("APPLY_UPDATE_EOF") < rendered.index('cat > "$AGENT_DIR/patronai_update.py"')
+    for marker in ("PATRONAI_UPDATE_EOF", "PRODUCT_UPDATE_CORE_EOF", "RAVEN_ED25519_EOF", "AGENT_TRUSTED_KEYS_EOF"):
+        assert rendered.count(f"\n{marker}\n") == 1, marker
+    assert "{{" not in rendered[rendered.index("APPLY_UPDATE_EOF"):rendered.index('rm -f "$_INCOMING_KEYS"')]
+
+
+def test_ps1_installer_writes_the_signed_updater_byte_for_byte():
+    """No BOM, unlike the other base64 scripts: the module reads JSON as
+    plain UTF-8, and the module must match PINS.json."""
+    rendered = _rendered_installer("windows", "setup_agent.ps1")
+    section = rendered[rendered.index("The signed updater's own files"):rendered.index("Remove-Item -Path $IncomingKeys")]
+    payloads = [base64.b64decode(m) for m in _re.findall(r'FromBase64String\("([^"]+)"\)', section)]
+    expected = [(TEMPLATE_DIR / name).read_bytes() for name in (*_UPDATER_FILES, "agent-trusted-keys.json")]
+    assert payloads == expected
+    assert not any(p.startswith(b"\xef\xbb\xbf") for p in payloads)

@@ -6,6 +6,40 @@ $Log         = Join-Path $AgentDir "agent.log"
 if (-not (Test-Path $ConfigPath)) { exit 0 }
 $Cfg = Get-Content $ConfigPath | ConvertFrom-Json
 
+# 0. The bootstrap (auto-update Phase 8, Odoo task 20138), as heartbeat.sh does: while today's apply_update.ps1 (not
+#    the signed updater) is in place, a bundle it unzipped into %TEMP% that carries the signed updater is staged
+#    (today's updater runs this script in-process as its smoke test, so the bundle is still there), and a staged
+#    updater is installed on a later run, once no update is running. patronai_update.py decides; this step only
+#    calls it. Best-effort: it never stops the heartbeat and never exits (today's updater would exit with it).
+$PaPrevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    $PaUpdater = Join-Path $AgentDir "apply_update.ps1"
+    $PaHead = ""
+    if (Test-Path -LiteralPath $PaUpdater -PathType Leaf) {
+        $PaBytes = [System.IO.File]::ReadAllBytes($PaUpdater)
+        $PaHead = [System.Text.Encoding]::ASCII.GetString($PaBytes, 0, [Math]::Min(400, $PaBytes.Length))
+    }
+    $PaPy = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($PaHead -and $PaHead -notmatch "Signed releases only" -and $PaPy) {
+        $PaLink = [System.IO.FileAttributes]::ReparsePoint
+        foreach ($PaBundle in @(Get-ChildItem -LiteralPath $env:TEMP -Directory -Filter "patronai-update-extract-*" `
+                                    -ErrorAction SilentlyContinue)) {
+            if ($PaBundle.Attributes -band $PaLink) { continue }
+            $PaHelper = Join-Path $PaBundle.FullName "patronai_update.py"
+            if (Test-Path -LiteralPath $PaHelper -PathType Leaf) {
+                $null = & $PaPy.Source $PaHelper bootstrap-stage --bundle $PaBundle.FullName --state-dir $AgentDir `
+                    --os windows 2>$null
+            }
+        }
+        $PaStage = Join-Path $AgentDir "_bootstrap_stage"
+        $PaStaged = Join-Path $PaStage "patronai_update.py"
+        if ((Test-Path -LiteralPath $PaStaged -PathType Leaf) -and -not ((Get-Item -LiteralPath $PaStage).Attributes -band $PaLink)) {
+            $null = & $PaPy.Source $PaStaged bootstrap-install --state-dir $AgentDir --os windows 2>$null
+        }
+    }
+} catch { } finally { $ErrorActionPreference = $PaPrevEap }
+
 # 1. Refresh URLs from urls.json (best-effort).
 if (Test-Path $RefreshFile) {
     $RefreshUrl = (Get-Content $RefreshFile).Trim()
@@ -108,7 +142,8 @@ try {
 } catch {
     if ($_.Exception.Response) { $HttpStatus = [int]$_.Exception.Response.StatusCode }
 }
-$Ts = (Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ")
+# UTC, as the Z says (it was local time): the updater's probation compares these with its own UTC times.
+$Ts = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
 "{`"ts`":`"$Ts`",`"type`":`"heartbeat`",`"http_status`":$HttpStatus}" | Add-Content -Path $Log
 
 # Step 0.1 — hook coverage backstop. Walk every .git under USERPROFILE
