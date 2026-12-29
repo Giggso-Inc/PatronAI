@@ -1,6 +1,6 @@
 # =============================================================
 # FILE: scripts/build_agent_update_bundle.py
-# VERSION: 1.2.0
+# VERSION: 1.2.1
 # OWNER: Giggso Inc
 # PURPOSE: Package the generic, per-device agent scripts (heartbeat/scan/
 #          hook_chain/pre_commit_hook/diagnose) into a versioned zip for
@@ -38,6 +38,7 @@
 # AUDIT LOG:
 #   v1.1.0  2026-12-28  Signed mode refuses (PATRONAI_SIGNED_MODE).
 #   v1.2.0  2026-12-28  The updater ships in the bundle; --out-dir builds only.
+#   v1.2.1  2026-12-29  Refuses while agent-trusted-keys.json has no usable key (PR #117 review).
 # =============================================================
 from __future__ import annotations
 
@@ -53,6 +54,7 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 
+from release_keys import key_problem
 from scan_fragment_loader import load_scan_fragments
 
 log = logging.getLogger("marauder-scan.build_agent_update_bundle")
@@ -182,6 +184,9 @@ def build_and_publish(store, agent_version: Optional[str] = None) -> dict:
     )
     if not version:
         return {"success": False, "error": "agent/AGENT_VERSION is empty or missing"}
+    problem = key_problem(TEMPLATE_DIR)
+    if problem:
+        return {"success": False, "error": problem}
 
     try:
         windows_zip = _build_zip(WINDOWS_FILES)
@@ -229,7 +234,11 @@ def build_and_publish(store, agent_version: Optional[str] = None) -> dict:
 
 
 def build_bundles(out_dir: Path) -> list[dict]:
-    """Write both zips into out_dir and describe them; uploads nothing (S5-5)."""
+    """Write both zips into out_dir and describe them; uploads nothing (S5-5). ValueError without a usable
+    release key."""
+    problem = key_problem(TEMPLATE_DIR)
+    if problem:
+        raise ValueError(problem)
     out_dir.mkdir(parents=True, exist_ok=True)
     built = []
     for name, files in BUNDLES.items():

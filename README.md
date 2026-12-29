@@ -335,12 +335,14 @@ by your Raven Hub:
    size and SHA-256, the build and its blocked releases, and waits for the update
    window set on the Hub.
 3. It backs up its scripts and switches them, the updater included. If the new
-   updater doesn't run, a heartbeat isn't accepted or the scan script is incomplete,
-   it puts the backup back and blocks that release on the machine.
+   updater doesn't run, no heartbeat is accepted within about three minutes or the
+   scan script is incomplete, it puts the backup back and blocks that release on the
+   machine.
 4. For 24 hours the release is in probation: it passes with 12 accepted heartbeats
    and one scan, and an hour of refused heartbeats rolls it back.
 5. Each result (`switched`, `failed`, `rolled_back`) goes to the Hub through
-   `POST /agent/update-report`.
+   `POST /agent/update-report`. The server passes on at most 25 per agent a minute;
+   the agent keeps the rest and sends them again.
 
 Its files are in `~/.patronai/` (`%USERPROFILE%\.patronai\` on Windows): `device_id`,
 `trusted_keys.json`, `update-state.json`, `update-journal.json` (only during a switch)
@@ -351,7 +353,9 @@ the server's `agent_update_relay` log line says why.
 Agents installed before this build keep today's updater until the bootstrap release.
 With `PATRONAI_SIGNED_MODE=signed` the publish button and
 `scripts/build_agent_update_bundle.py` refuse; `--out-dir <dir>` builds the two
-bundles for signing without uploading them. Setting up the relay, its `relay` codes
+bundles for signing without uploading them. While
+`agent/install/agent-trusted-keys.json` has no usable public key, no installer is
+rendered and no bundle built: an agent without a key could never update. Setting up the relay, its `relay` codes
 and backing out: raven-enterprise's `docs/ops/agent-auto-update-runbook.md`,
 sections 10.5 and 10.9.
 

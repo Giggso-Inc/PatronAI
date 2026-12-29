@@ -78,6 +78,7 @@ def test_signed_mode_refuses_before_building_anything(monkeypatch, no_catalog, v
 def test_legacy_publishes_as_before(monkeypatch, no_catalog):
     monkeypatch.setenv(bundle.SIGNED_MODE_ENV, "legacy")
     monkeypatch.setattr(bundle, "_build_zip", lambda names: ("|".join(names)).encode())
+    monkeypatch.setattr(bundle, "key_problem", lambda _folder: None)
     store = FakeStore()
     result = bundle.build_and_publish(store, agent_version="9.9.9")
     assert result == {"success": True, "version": "9.9.9", "error": None}

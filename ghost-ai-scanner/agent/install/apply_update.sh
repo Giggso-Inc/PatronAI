@@ -33,7 +33,8 @@ PY="python3"
 BACKUP_PREFIX="_backup_"
 KEEP_BACKUPS=3
 LOCK_STALE_S=7200
-HEARTBEAT_RETRY_S="${PATRONAI_HEARTBEAT_RETRY_S:-10}"
+HEARTBEAT_RETRIES=3
+HEARTBEAT_RETRY_S="${PATRONAI_HEARTBEAT_RETRY_S:-60}"
 
 [ -f "$CONFIG" ] || exit 0
 
@@ -269,7 +270,7 @@ watch_probation() {
 
 # --- Step 6: the switch. Sets REASON and CUTOVER_STARTED; 0 when the new release is healthy. ------------------
 do_switch() {
-  local f begun=""
+  local f begun="" tries
   BACKUP_DIR="$AGENT_DIR/${BACKUP_PREFIX}${LOCAL_VERSION:-unknown}_$(date +%s)"
   if ! mkdir "$BACKUP_DIR" 2>/dev/null; then
     REASON="backup_failed"; BACKUP_DIR=""
@@ -305,14 +306,17 @@ do_switch() {
     REASON="verify:updater"
     return 1
   fi
-  # One retry: a rollback blocks this release on this machine, so one network blip shouldn't cost it (S5-4).
-  if ! heartbeat_ok; then
-    sleep "$HEARTBEAT_RETRY_S"
-    if ! heartbeat_ok; then
+  # A rollback blocks this release on this machine, so a few minutes without a network, as on a laptop that just
+  # woke up, shouldn't cost it (S5-4).
+  tries=0
+  until heartbeat_ok; do
+    if [ $tries -ge $HEARTBEAT_RETRIES ]; then
       REASON="health:heartbeat"
       return 1
     fi
-  fi
+    tries=$((tries + 1))
+    sleep "$HEARTBEAT_RETRY_S"
+  done
   if ! scan_ok; then
     REASON="health:scan"
     return 1
