@@ -66,9 +66,18 @@ class FakeStore:
 
     def __init__(self):
         self.objects: dict[str, bytes] = {}
+        self.unreadable: set[str] = set()
 
     def _get(self, key):
         return self.objects.get(key, b"")
+
+    def _get_strict(self, key):
+        if key in self.unreadable:
+            raise OSError("storage is down")
+        return self._get(key)
+
+    def bind(self, device_id, token=TOKEN):
+        self.objects[f"config/HOOK_AGENTS/{token}/device.json"] = json.dumps({"device_id": device_id}).encode()
 
     def add_token(self, token=TOKEN, **meta):
         meta = {"token": token, "recipient_email": EMAIL, "os_type": "linux", **meta}
@@ -235,13 +244,21 @@ def test_a_key_outside_the_mirrored_release_is_refused_even_if_the_hub_names_it(
     assert _offer(store, settings={**SETTINGS, "bundle_key_unix": swapped}) == _no("package_mismatch")
 
 
-def test_the_bound_device_id_is_sent_and_an_odd_one_left_out(hub, store):
-    store.add_token(device_id=DEVICE.upper())
-    _offer(store)
-    assert hub.posts[-1]["json"]["device_id"] == DEVICE
-    store.add_token(device_id="not-a-uuid")
+def test_the_bound_device_id_is_sent(hub, store):
     _offer(store)
     assert "device_id" not in hub.posts[-1]["json"]
+    store.bind(DEVICE)
+    _offer(store)
+    assert hub.posts[-1]["json"]["device_id"] == DEVICE
+
+
+def test_an_unreadable_binding_is_no_offer(hub, store):
+    """Without its device_id the Hub can't tell that a machine has moved to signed updates."""
+    store.bind("not-a-uuid")
+    assert _offer(store) == _no("bind_failed")
+    store.unreadable.add(f"config/HOOK_AGENTS/{TOKEN}/device.json")
+    assert _offer(store) == _no("bind_failed")
+    assert hub.posts == []
 
 
 @pytest.mark.parametrize("version", ["", None, "2.2", "v2.2.4", 224])
@@ -496,7 +513,7 @@ def agent_store(monkeypatch):
     made.s3 = MagicMock()
     made.s3.generate_presigned_url.side_effect = lambda op, Params, ExpiresIn: f"https://s3.test/{Params['Key']}?sig"
     made.objects = {}
-    made._get = lambda key: made.objects.get(key, b"")
+    made._get = made._get_strict = lambda key: made.objects.get(key, b"")
     made._put = lambda key, body, content_type: made.objects.__setitem__(key, body) or True
     made.get_update_settings = lambda: dict(SETTINGS)
     made.get_heartbeat = lambda token: {"agent_version": "2.2.4"}

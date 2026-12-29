@@ -171,6 +171,25 @@ class ObjectStore:
     def _put(self, bucket: str, key: str, body: bytes, content_type: str = "application/json") -> None:
         raise NotImplementedError
 
+    def put_if_absent(self, bucket: str, key: str, body: bytes, content_type: str = "application/json") -> bool:
+        """Create `key` only when nothing is there. True when this call created it, False when an
+        object already exists; any other problem raises.
+
+        One winner is guaranteed on S3/MinIO, Azure and GCS, which have a conditional create. A
+        backend without one (OCI's S3-compatible API documents none) checks and then writes, so a
+        caller that needs one winner must read the object back."""
+        data = body if isinstance(body, (bytes, bytearray)) else bytes(body or b"")
+        if not self._create(bucket, key, bytes(data), content_type):
+            return False
+        _record_put(bucket, key, bytes(data), content_type, getattr(self, "mode", "s3"))
+        return True
+
+    def _create(self, bucket: str, key: str, body: bytes, content_type: str) -> bool:
+        if self.exists(bucket, key):
+            return False
+        self._put(bucket, key, body, content_type)
+        return True
+
     def delete(self, bucket: str, key: str) -> None:
         raise NotImplementedError
 
@@ -260,6 +279,17 @@ class S3ObjectStore(ObjectStore):
     def _put(self, bucket: str, key: str, body: bytes, content_type: str = "application/json") -> None:
         self._client.put_object(Bucket=bucket, Key=key, Body=body, ContentType=content_type)
 
+    def _create(self, bucket: str, key: str, body: bytes, content_type: str) -> bool:
+        from botocore.exceptions import ClientError
+        try:
+            self._client.put_object(Bucket=bucket, Key=key, Body=body, ContentType=content_type, IfNoneMatch="*")
+        except ClientError as exc:
+            # 412: it exists. 409: another create of the same key was still running.
+            if exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") in (409, 412):
+                return False
+            raise
+        return True
+
     def delete(self, bucket: str, key: str) -> None:
         self.client.delete_object(Bucket=bucket, Key=key)
 
@@ -321,6 +351,14 @@ class AzureObjectStore(ObjectStore):
     def _put(self, bucket: str, key: str, body: bytes, content_type: str = "application/json") -> None:
         self.service.get_blob_client(container=bucket, blob=key).upload_blob(body, overwrite=True)
 
+    def _create(self, bucket: str, key: str, body: bytes, content_type: str) -> bool:
+        from azure.core.exceptions import ResourceExistsError
+        try:
+            self.service.get_blob_client(container=bucket, blob=key).upload_blob(body, overwrite=False)
+        except ResourceExistsError:
+            return False
+        return True
+
     def delete(self, bucket: str, key: str) -> None:
         self.service.get_blob_client(container=bucket, blob=key).delete_blob()
 
@@ -370,6 +408,15 @@ class GcsObjectStore(ObjectStore):
 
     def _put(self, bucket: str, key: str, body: bytes, content_type: str = "application/json") -> None:
         self.client.bucket(bucket).blob(key).upload_from_string(body, content_type=content_type)
+
+    def _create(self, bucket: str, key: str, body: bytes, content_type: str) -> bool:
+        from google.api_core.exceptions import PreconditionFailed
+        try:
+            self.client.bucket(bucket).blob(key).upload_from_string(
+                body, content_type=content_type, if_generation_match=0)  # 0: only when it doesn't exist
+        except PreconditionFailed:
+            return False
+        return True
 
     def delete(self, bucket: str, key: str) -> None:
         self.client.bucket(bucket).blob(key).delete()
