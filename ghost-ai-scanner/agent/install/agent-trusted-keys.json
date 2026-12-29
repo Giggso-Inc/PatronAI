@@ -1,4 +1,17 @@
 {
   "version": 1,
-  "keys": []
+  "keys": [
+    {
+      "key_id": "giggso-2026-a",
+      "status": "active",
+      "algorithm": "Ed25519",
+      "public_key": "cPldu4OegRTNcl7e0IEorWjTpPRqmuw/cRe9zThrX08="
+    },
+    {
+      "key_id": "giggso-2026-b",
+      "status": "standby",
+      "algorithm": "Ed25519",
+      "public_key": "7TsZYaggfbXlXFtthg6D776gTx6bXXoj34Ixl+mqLtE="
+    }
+  ]
 }
