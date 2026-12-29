@@ -16,6 +16,13 @@
 #      (the release is then blocked on this machine);
 #   6. reports switched, failed or rolled_back through the server, which relays it to the Raven Hub.
 #
+# THE BOOTSTRAP (auto-update Phase 8, raven-enterprise design.md slice 6), as apply_update.sh: with no signed release
+# in its state, this updater checks the installed files against the release the server passes on as `current`
+# (adopt). On a machine heartbeat.ps1 bootstrapped from today's updater, a mismatch puts the pre-bootstrap copy back
+# (today's apply_update.ps1 and scripts) and reports rolled_back bootstrap:selfcheck; a failed probation puts it back
+# too (bootstrap:health:<signal>); a passed one deletes it. While the bootstrap is in probation no other release is
+# taken. A fresh install with no copy is only checked, and a mismatch reported once.
+#
 # The bundle carries this script, patronai_update.py and the module too, so the updater updates itself.
 # config.json, the *_url.txt files, hub_base_url.txt, authorized_domains, agent.log, the key file and the state
 # files are never switched or rolled back. pending_update.json (written by heartbeat.ps1 for old updaters) is
@@ -35,6 +42,7 @@ $Helper       = Join-Path $AgentDir "patronai_update.py"
 $BackupPrefix = "_backup_"
 $KeepBackups  = 3
 $LockStaleSec = 7200
+$KeysName     = "agent-trusted-keys.json"   # merged, never switched: left out of adopt's comparison
 $HeartbeatRetryS = 10
 if ($env:PATRONAI_HEARTBEAT_RETRY_S -match '^\d{1,3}$') { $HeartbeatRetryS = [int]$env:PATRONAI_HEARTBEAT_RETRY_S }
 
@@ -351,17 +359,90 @@ function Watch-Probation {
     $heartbeats = if ($counts[0] -match '^\d+$') { $counts[0] } else { "0" }
     $scans = if ($counts[1] -match '^\d+$') { $counts[1] } else { "0" }
     $verdict = Get-Fields (Invoke-Core "probation" @("--healthy", $healthy, "--signal", $signal, "--heartbeats-ok",
-                                                     $heartbeats, "--scans", $scans)) @("verdict", "release", "version", "restore", "reason")
+                                                     $heartbeats, "--scans", $scans)) @("verdict", "release", "version", "restore", "reason",
+                                                                                        "spare", "bootstrap")
+    if ($verdict[0] -eq "pass" -and $verdict[6] -eq "1") {
+        # Known-good: the pre-bootstrap copy goes. Below the bootstrap is a reinstall (E6).
+        $null = Invoke-Helper @("drop-copy", "--state-dir", $StateDir, "--path", $verdict[5])
+        Write-UpdateLog "bootstrap_known_good" @{ release = $verdict[1] }
+    }
     if ($verdict[0] -ne "fail") { return $false }
     $back = ""
     try { $back = ([string](Get-Content (Join-Path $verdict[3] "agent_version.txt") -Raw -ErrorAction Stop)).Trim() } catch { }
     if (Restore-Backup $verdict[3]) {
         Write-UpdateLog "update_rolled_back" @{ from = $verdict[2]; to = $back; reason = $verdict[4] }
         Add-Report "rolled_back" $verdict[1] $verdict[2] $back $verdict[4]
+        # A failed bootstrap: today's updater and scripts are back, so its copy has done its job.
+        if ($verdict[4] -like "bootstrap:*") { $null = Invoke-Helper @("drop-copy", "--state-dir", $StateDir, "--path", $verdict[3]) }
     } else {
         Add-Report "failed" $verdict[1] $verdict[2] $back $verdict[4]
     }
     return $true
+}
+
+# --- Step 4a: the self-check of an install with no signed release yet (Phase 8 D6, D7). -------------------------
+# Sets $script:Undone when it put the pre-bootstrap copy back (today's updater is then installed again).
+function Invoke-AdoptCurrent {
+    param([string]$Plan)
+    $script:Undone = $false
+    $cur = Get-Fields $Plan @("current.release", "current.version", "current.release_json_url",
+                              "current.release_json_sig_url", "current.download_url")
+    if (-not $cur[0] -or $cur[1] -ne $script:LocalVersion) { return }
+    $mark = Get-Fields (Invoke-Helper @("bootstrap-state", "--state-dir", $StateDir, "--version", $script:LocalVersion)) @(
+        "marker", "backup", "since", "from", "skip", "stale")
+    $backup = $mark[1]; $since = $mark[2]; $from = $mark[3]
+    if ($mark[5] -eq "1") {    # the install that marker named didn't stay
+        $null = Invoke-Helper @("bootstrap-end", "--state-dir", $StateDir, "--drop-copy")
+        $backup = ""; $since = ""; $from = ""
+    }
+    if ($mark[4] -eq $cur[0]) { return }
+    $dir = Join-Path $script:TmpDir "adopt"
+    try { New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null } catch { return }
+    $zipName = "bundle-windows.zip"
+    $json = Join-Path $dir "release.json"
+    $sig = Join-Path $dir "release.json.sig"
+    $zip = Join-Path $dir $zipName
+    if (-not (Get-Link $cur[2] $json) -or -not (Get-Link $cur[3] $sig) -or -not (Get-Link $cur[4] $zip)) {
+        Write-UpdateLog "update_failed" @{ reason = "download_failed"; target = $script:LocalVersion }
+        Add-Report "failed" $cur[0] $script:LocalVersion $script:LocalVersion "download_failed" -Once
+        return
+    }
+    $pairs = @("--release-json", $json, "--sig", $sig, "--version", $script:LocalVersion, "--file", "$zipName=$zip",
+               "--root", $AgentDir, "--skip", $KeysName)
+    if ($backup -and $since) { $pairs += @("--backup", $backup, "--since", $since) }
+    $verdict = Get-Fields (Invoke-Core "adopt" $pairs) @("verdict", "reason", "in_probation")
+    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($verdict[0] -eq "adopted") {
+        $null = Invoke-Helper @("bootstrap-end", "--state-dir", $StateDir)    # the copy stays: probation's way back
+        Write-UpdateLog "update_adopted" @{ release = $cur[0]; version = $script:LocalVersion; probation = $verdict[2] }
+        $was = $script:LocalVersion
+        if ($from) { $was = $from }
+        Add-Report "switched" $cur[0] $was $script:LocalVersion ""
+    } elseif ($verdict[0] -eq "already") {
+        $null = Invoke-Helper @("bootstrap-end", "--state-dir", $StateDir)
+    } elseif ($verdict[0] -eq "unverified" -or $verdict[0] -eq "refused") {
+        $reason = $verdict[1]
+        if (-not $reason) { $reason = "check_failed" }
+        if ($backup) {
+            # D7: what failed includes this updater, so the files from before the bootstrap go back.
+            $back = ""
+            try { $back = ([string](Get-Content (Join-Path $backup "agent_version.txt") -Raw -ErrorAction Stop)).Trim() } catch { }
+            if (-not $back) { $back = $from }
+            $null = Invoke-Core "block" @("--release", $cur[0])
+            if (Restore-Backup $backup) {
+                Write-UpdateLog "update_rolled_back" @{ from = $script:LocalVersion; to = $back; reason = "bootstrap:selfcheck"; detail = $reason }
+                Add-Report "rolled_back" $cur[0] $script:LocalVersion $back "bootstrap:selfcheck"
+                $null = Invoke-Helper @("bootstrap-end", "--state-dir", $StateDir, "--drop-copy")
+            } else {
+                Add-Report "failed" $cur[0] $script:LocalVersion $back "bootstrap:selfcheck"
+            }
+            $script:Undone = $true
+        } else {
+            Write-UpdateLog "update_failed" @{ reason = $reason; target = $script:LocalVersion }
+            $null = Invoke-Helper @("bootstrap-end", "--state-dir", $StateDir, "--skip", $cur[0])
+            Add-Report "failed" $cur[0] $script:LocalVersion $script:LocalVersion $reason -Once
+        }
+    }
 }
 
 # --- Step 6: the switch. Sets Reason and CutoverStarted; $true when the new release is healthy. ----------------
@@ -481,7 +562,17 @@ function Invoke-Main {
         if ($installedRelease -match '^patronai-[A-Za-z0-9._-]+$') { $query += "&release=$installedRelease" }
         $answer = Invoke-ServerGet "/agent/update-check?$query"
         if ($null -eq $answer) { return }
-        $plan = Get-Fields (Invoke-Helper @("offer") $answer) @("act", "window", "deadline", "past_deadline",
+        $planJson = Invoke-Helper @("offer") $answer
+        # 4a. No signed release yet: check this install against the server's `current`, offer or not.
+        if (-not $installedRelease) {
+            Invoke-AdoptCurrent $planJson
+            Send-Reports
+            if ($script:Undone) { return }
+        }
+        # While the bootstrap is in probation no other release is taken: one failing later would restore the
+        # bootstrap, not today's updater, and the Hub would not see the bootstrap undone (D-790).
+        if ((Get-Fields (Invoke-Core "state") @("state.probation.bootstrap"))[0] -eq "1") { return }
+        $plan = Get-Fields $planJson @("act", "window", "deadline", "past_deadline",
             "release_json_url", "release_json_sig_url", "download_url", "release", "version")
         if ($plan[0] -ne "1") { return }
         $offeredRelease = $plan[7]; $offeredVersion = $plan[8]

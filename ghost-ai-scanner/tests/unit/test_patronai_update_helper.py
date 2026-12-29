@@ -464,8 +464,9 @@ def test_stdlib_only_and_python_38():
             imported.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
             imported.add((node.module or "").split(".")[0])
-    assert imported <= {"__future__", "argparse", "json", "os", "re", "shutil", "sys", "tempfile", "uuid",
-                        "datetime", "pathlib", "typing"}
+    # subprocess: bootstrap-install checks that the installed module and helper answer (Phase 8 slice 6).
+    assert imported <= {"__future__", "argparse", "json", "os", "re", "shutil", "subprocess", "sys", "tempfile",
+                        "uuid", "datetime", "pathlib", "typing"}
 
 
 def test_nothing_prints_a_link():
@@ -528,3 +529,382 @@ def test_build_only_command_refuses_other_arguments():
     done = subprocess.run([sys.executable, str(REPO / "scripts" / "build_agent_update_bundle.py"), "--publish"],
                           capture_output=True, text=True, timeout=60, check=False)
     assert done.returncode == 2 and "usage" in done.stderr
+
+
+# ── the bootstrap (auto-update Phase 8, slice 6) ─────────────────────────────
+# Every path handed to a copy or a delete below is inside the test's own tmp_path.
+
+TODAYS = REPO / "tests" / "fixtures" / "todays_agent"
+OLD, NEW = "2.2.4", "2.3.0"
+NOW = datetime(2027, 1, 20, 21, 0, tzinfo=timezone.utc)
+SHIPPED_KEYS = {"version": 1, "keys": [{"key_id": "giggso-release-1", "algorithm": "Ed25519", "status": "active",
+                                        "public_key": base64.b64encode(b"g" * 32).decode()}]}
+
+
+def _tree(os_name: str) -> dict[str, bytes]:
+    names = bundle_builder.UNIX_FILES if os_name == "unix" else bundle_builder.WINDOWS_FILES
+    with zipfile.ZipFile(io.BytesIO(bundle_builder._build_zip(names))) as zf:
+        return {name: zf.read(name) for name in zf.namelist()}
+
+
+def _bootstrapping(tmp_path: Path, os_name: str = "unix") -> tuple[Path, Path]:
+    """~/.patronai as today's updater leaves it just after installing the bootstrap's five scripts (with its backup
+    of the old ones), and today's unzipped bundle."""
+    agent = tmp_path / "home" / ".patronai"
+    agent.mkdir(parents=True)
+    updater = pu.UPDATER_SCRIPT[os_name]
+    tree = _tree(os_name)
+    backup = agent / f"_backup_{OLD}_1700000000"
+    backup.mkdir()
+    for name in pu.TODAYS_FIVE[os_name]:
+        (backup / name).write_text(f"old {name}\n")
+        (agent / name).write_bytes(tree[name])
+    (backup / "agent_version.txt").write_text(OLD + "\n")
+    (agent / updater).write_bytes((TODAYS / updater).read_bytes())
+    (agent / "agent_version.txt").write_text(NEW + "\n")
+    bundle = tmp_path / "tmp" / "patronai-update-extract-Ab12Cd"
+    bundle.mkdir(parents=True)
+    for name, data in tree.items():
+        (bundle / name).write_bytes(data)
+    (bundle / pu.KEYS_FILE).write_text(json.dumps(SHIPPED_KEYS))   # a release bundle carries Giggso's keys
+    return agent, bundle
+
+
+def _staged(tmp_path: Path, os_name: str = "unix") -> Path:
+    agent, bundle = _bootstrapping(tmp_path, os_name)
+    assert pu.bootstrap_stage(bundle, agent, os_name)["staged"] is True
+    return agent
+
+
+def test_todays_fixtures_are_todays_files():
+    pins = {"apply_update.sh": "c992542006ea743c379c79049dbd1e2b573954d2a6473c21e69a06f73213618d",
+            "heartbeat.sh": "8b2bf2289344b9885480c1d15ffda34678fd1033f44b1642a5d2a041b2f5c9cd",
+            "apply_update.ps1": "09fafa615f9f66c1a967ab371969da4f250597e828e52f693e35d3b5ce2e39cb",
+            "heartbeat.ps1": "2eec7180c5a2b5574feb219a5e4b39b4b65aed2370c518f9f3a571fb35ce5bb6"}
+    for name, digest in pins.items():   # git show ea99e25:ghost-ai-scanner/agent/install/<name>
+        assert hashlib.sha256((TODAYS / name).read_bytes()).hexdigest() == digest, name
+        assert pu.SIGNED_UPDATER_MARK not in (TODAYS / name).read_bytes()[:400]
+    for name in pu.UPDATER_SCRIPT.values():
+        assert pu.SIGNED_UPDATER_MARK in (INSTALL / name).read_bytes()[:400], name
+
+
+@pytest.mark.parametrize("os_name", ["unix", "windows"])
+def test_stage_copies_the_new_updater_and_changes_nothing_else(tmp_path, os_name):
+    agent, bundle = _bootstrapping(tmp_path, os_name)
+    before = {p.name: p.read_bytes() for p in agent.iterdir() if p.is_file()}
+    assert pu.bootstrap_stage(bundle, agent, os_name) == {"ok": True, "staged": True, "version": NEW}
+    stage = agent / pu.STAGE_DIR
+    assert sorted(p.name for p in stage.iterdir()) == sorted([*pu._bootstrap_files(os_name), pu.STAGE_FILE])
+    for name in pu._bootstrap_files(os_name):
+        assert (stage / name).read_bytes() == (bundle / name).read_bytes()
+    assert json.loads((stage / pu.STAGE_FILE).read_text())["version"] == NEW
+    after = {p.name: p.read_bytes() for p in agent.iterdir() if p.is_file() and p.name != "agent.log"}
+    assert after == before
+    assert '"type":"bootstrap_staged"' in (agent / "agent.log").read_text()
+
+
+def test_stage_replaces_an_older_stage(tmp_path):
+    agent, bundle = _bootstrapping(tmp_path)
+    (agent / pu.STAGE_DIR).mkdir()
+    (agent / pu.STAGE_DIR / "leftover.txt").write_text("x")
+    assert pu.bootstrap_stage(bundle, agent, "unix")["staged"] is True
+    assert not (agent / pu.STAGE_DIR / "leftover.txt").exists()
+
+
+@pytest.mark.parametrize("change, why", [
+    ("signed_updater", "signed_updater"), ("no_updater", "none_updater"), ("other_name", "not_this_bundle"),
+    ("other_heartbeat", "not_this_bundle"), ("linked_bundle", "not_this_bundle"), ("missing_file", "bundle_incomplete"),
+    ("linked_file", "bundle_incomplete"),
+    ("bad_python", "syntax_check_failed"), ("bad_keys", "syntax_check_failed"), ("no_version", "no_version"),
+])
+def test_stage_takes_only_todays_bundle_for_this_heartbeat(tmp_path, change, why):
+    agent, bundle = _bootstrapping(tmp_path)
+    if change == "signed_updater":
+        (agent / "apply_update.sh").write_bytes((INSTALL / "apply_update.sh").read_bytes())
+    elif change == "no_updater":
+        (agent / "apply_update.sh").unlink()
+    elif change == "other_name":
+        bundle = bundle.rename(bundle.with_name("patronai-update-Ab12Cd"))
+    elif change == "other_heartbeat":
+        (bundle / "heartbeat.sh").write_text("#!/usr/bin/env bash\necho another\n")
+    elif change == "linked_bundle":
+        link = bundle.with_name("patronai-update-extract-link")
+        link.symlink_to(bundle, target_is_directory=True)
+        bundle = link
+    elif change == "missing_file":
+        (bundle / "raven_ed25519.py").unlink()
+    elif change == "linked_file":    # a link to a decoy inside this test's own folder: never followed
+        decoy = tmp_path / "decoy_ed25519.py"
+        decoy.write_bytes((bundle / "raven_ed25519.py").read_bytes())
+        (bundle / "raven_ed25519.py").unlink()
+        (bundle / "raven_ed25519.py").symlink_to(decoy)
+    elif change == "bad_python":
+        (bundle / "patronai_update.py").write_text("def broken(:\n")
+    elif change == "bad_keys":
+        (bundle / "agent-trusted-keys.json").write_text("[1]")
+    elif change == "no_version":
+        (agent / "agent_version.txt").write_text("unknown\n")
+    result = pu.bootstrap_stage(bundle, agent, "unix")
+    assert result["staged"] is False and result["why"] == why
+    assert not (agent / pu.STAGE_DIR).exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid") or os.getuid() == 0, reason="needs a folder owned by someone else")
+def test_stage_never_takes_a_folder_someone_else_owns(tmp_path, monkeypatch):
+    agent, bundle = _bootstrapping(tmp_path)
+    monkeypatch.setattr(pu.os, "getuid", lambda: os.getuid() + 1)
+    assert pu.bootstrap_stage(bundle, agent, "unix")["why"] == "not_this_bundle"
+
+
+@pytest.mark.parametrize("os_name", ["unix", "windows"])
+def test_install_puts_the_new_updater_in_place_and_keeps_the_old_one(tmp_path, os_name):
+    agent = _staged(tmp_path, os_name)
+    stage = agent / pu.STAGE_DIR
+    staged = {name: (stage / name).read_bytes() for name in (*pu.UPDATER_FILES, pu.UPDATER_SCRIPT[os_name])}
+    shipped = {key["key_id"] for key in json.loads((stage / pu.KEYS_FILE).read_text())["keys"]}
+    todays = (agent / pu.UPDATER_SCRIPT[os_name]).read_bytes()
+    result = pu.bootstrap_install(agent, os_name, NOW)
+    copy = agent / f"_pre_bootstrap_{int(NOW.timestamp())}"
+    assert result == {"ok": True, "installed": True, "version": NEW, "from": OLD, "backup": str(copy)}
+    for name, data in staged.items():
+        assert (agent / name).read_bytes() == data, name
+    trusted = {key["key_id"] for key in json.loads((agent / "trusted_keys.json").read_text())["keys"]}
+    assert shipped and trusted == shipped, "the bundle's keys are merged, as a fresh install does"
+    assert not (agent / pu.KEYS_FILE).exists()
+    assert sorted(p.name for p in copy.iterdir()) == sorted([*pu.TODAYS_FIVE[os_name], "agent_version.txt",
+                                                             pu.UPDATER_SCRIPT[os_name]])
+    assert (copy / pu.UPDATER_SCRIPT[os_name]).read_bytes() == todays
+    assert (copy / pu.TODAYS_FIVE[os_name][0]).read_text() == f"old {pu.TODAYS_FIVE[os_name][0]}\n"
+    assert (copy / "agent_version.txt").read_text().strip() == OLD
+    assert json.loads((agent / pu.BOOTSTRAP_FILE).read_text()) == {
+        "v": 1, "version": NEW, "from": OLD, "backup": str(copy), "since": "2027-01-20T21:00:00Z"}
+    assert not stage.exists() and not (agent / pu.LOCK_NAME).exists()
+    assert '"type":"bootstrap_installed"' in (agent / "agent.log").read_text()
+    if os_name == "unix":
+        assert os.access(agent / "apply_update.sh", os.X_OK)
+
+
+def test_install_merges_keys_and_never_removes_one(tmp_path):
+    agent = _staged(tmp_path)
+    own = {"key_id": "machine-own-1", "algorithm": "Ed25519", "status": "active",
+           "public_key": base64.b64encode(b"k" * 32).decode()}
+    (agent / "trusted_keys.json").write_text(json.dumps({"version": 1, "keys": [own]}))
+    assert pu.bootstrap_install(agent, "unix", NOW)["installed"] is True
+    trusted = {key["key_id"] for key in json.loads((agent / "trusted_keys.json").read_text())["keys"]}
+    assert "machine-own-1" in trusted and len(trusted) > 1
+
+
+def test_keys_that_will_not_merge_leave_todays_updater(tmp_path):
+    agent = _staged(tmp_path)
+    todays = (agent / "apply_update.sh").read_bytes()
+    (agent / pu.STAGE_DIR / pu.KEYS_FILE).write_text('{"version": 1, "keys": "none"}')
+    assert pu.bootstrap_install(agent, "unix", NOW)["why"] == "keys_not_merged"
+    assert (agent / "apply_update.sh").read_bytes() == todays and not list(agent.glob("_pre_bootstrap_*"))
+    assert json.loads((agent / pu.BOOTSTRAP_FILE).read_text())["failed"] == "keys_not_merged"
+
+
+def _lock(agent: Path, body: bytes, age_s: float) -> None:
+    path = agent / pu.LOCK_NAME
+    path.write_bytes(body)
+    moment = NOW.timestamp() - age_s
+    os.utime(path, (moment, moment))
+
+
+@pytest.mark.parametrize("body", [
+    lambda at: json.dumps({"pid": 7, "started_at": int(at)}).encode(),                  # today's macOS/Linux updater
+    lambda at: b"\xef\xbb\xbf" + json.dumps(                                             # today's Windows updater
+        {"pid": 7, "started_at": datetime.fromtimestamp(at, timezone(timedelta(hours=5))).strftime(
+            "%Y-%m-%dT%H:%M:%S.1234567+05:00")}).encode(),
+    lambda at: json.dumps({"pid": 7, "started_at": str(int(at))}).encode(),
+    lambda at: b"{half a lock",                                                         # unreadable: its file time
+])
+def test_install_waits_while_an_updater_runs(tmp_path, body):
+    agent = _staged(tmp_path)
+    _lock(agent, body(NOW.timestamp() - 600), 600)
+    assert pu.bootstrap_install(agent, "unix", NOW) == {"ok": True, "installed": False, "why": "locked"}
+    assert (agent / pu.STAGE_DIR).is_dir() and not (agent / pu.BOOTSTRAP_FILE).exists()
+    assert pu.SIGNED_UPDATER_MARK not in (agent / "apply_update.sh").read_bytes()[:400]
+
+
+def test_a_lock_two_hours_old_is_from_a_run_that_died(tmp_path):
+    agent = _staged(tmp_path)
+    _lock(agent, json.dumps({"pid": 7, "started_at": int(NOW.timestamp()) - 7300}).encode(), 7300)
+    assert pu.bootstrap_install(agent, "unix", NOW)["installed"] is True
+
+
+def test_install_gives_up_the_stage_when_todays_updater_put_the_old_scripts_back(tmp_path):
+    agent = _staged(tmp_path)
+    (agent / "agent_version.txt").write_text(OLD + "\n")
+    assert pu.bootstrap_install(agent, "unix", NOW)["why"] == "version_changed"
+    assert not (agent / pu.STAGE_DIR).exists()
+    assert pu.SIGNED_UPDATER_MARK not in (agent / "apply_update.sh").read_bytes()[:400]
+
+
+def test_install_after_the_signed_updater_is_in_place_only_tidies(tmp_path):
+    agent = _staged(tmp_path)
+    (agent / "apply_update.sh").write_bytes((INSTALL / "apply_update.sh").read_bytes())
+    assert pu.bootstrap_install(agent, "unix", NOW)["why"] == "signed_updater"
+    assert not (agent / pu.STAGE_DIR).exists() and not (agent / pu.BOOTSTRAP_FILE).exists()
+
+
+@pytest.mark.parametrize("stage_doc", [None, {"v": 1, "version": NEW, "os": "windows"}, {"v": 1, "version": "x"}])
+def test_install_without_a_sound_stage_does_nothing(tmp_path, stage_doc):
+    agent = _staged(tmp_path)
+    if stage_doc is None:
+        (agent / pu.STAGE_DIR / pu.STAGE_FILE).unlink()
+    else:
+        (agent / pu.STAGE_DIR / pu.STAGE_FILE).write_text(json.dumps(stage_doc))
+    assert pu.bootstrap_install(agent, "unix", NOW)["why"] == "no_stage"
+    assert pu.SIGNED_UPDATER_MARK not in (agent / "apply_update.sh").read_bytes()[:400]
+
+
+def test_install_without_todays_backup_installs_nothing_and_tries_again_a_day_later(tmp_path):
+    agent = _staged(tmp_path)
+    (agent / f"_backup_{OLD}_1700000000" / "heartbeat.sh").unlink()   # not a backup of today's scripts any more
+    assert pu.bootstrap_install(agent, "unix", NOW)["why"] == "no_backup"
+    assert pu.SIGNED_UPDATER_MARK not in (agent / "apply_update.sh").read_bytes()[:400]
+    assert json.loads((agent / pu.BOOTSTRAP_FILE).read_text())["failed"] == "no_backup"
+    assert pu.bootstrap_install(agent, "unix", NOW + timedelta(hours=23))["why"] == "retry_later"
+    assert pu.bootstrap_install(agent, "unix", NOW + timedelta(hours=25))["why"] == "no_backup"
+    assert '"reason":"no_backup"' in (agent / "agent.log").read_text()
+    assert not (agent / pu.LOCK_NAME).exists()
+
+
+def test_install_takes_the_newest_backup_of_another_version(tmp_path):
+    agent = _staged(tmp_path)
+    for name, version in ((f"_backup_{OLD}_1600000000", "2.1.0"), (f"_backup_{NEW}_1800000000", NEW),
+                          ("_backup__1650000000", "")):
+        (agent / name).mkdir()
+        (agent / name / "heartbeat.sh").write_text(f"from {name}\n")
+        if version:
+            (agent / name / "agent_version.txt").write_text(version + "\n")
+    copy = Path(pu.bootstrap_install(agent, "unix", NOW)["backup"])
+    assert (copy / "heartbeat.sh").read_text() == "old heartbeat.sh\n"
+
+
+def test_an_updater_that_does_not_answer_puts_todays_back(tmp_path):
+    agent = _staged(tmp_path)
+    todays = (agent / "apply_update.sh").read_bytes()
+    (agent / pu.STAGE_DIR / "patronai_update.py").write_text("print('0')\n")   # its `get` answers wrongly
+    result = pu.bootstrap_install(agent, "unix", NOW)
+    assert result["why"] == "updater_check_failed"
+    assert (agent / "apply_update.sh").read_bytes() == todays
+    assert not list(agent.glob("_pre_bootstrap_*")) and not (agent / pu.LOCK_NAME).exists()
+    assert json.loads((agent / pu.BOOTSTRAP_FILE).read_text())["failed"] == "updater_check_failed"
+
+
+def test_bootstrap_state_reads_the_marker_for_this_version(tmp_path):
+    agent = _staged(tmp_path)
+    copy = Path(pu.bootstrap_install(agent, "unix", NOW)["backup"])
+    assert pu.bootstrap_state(agent, NEW) == {"ok": True, "marker": True, "backup": str(copy),
+                                              "since": "2027-01-20T21:00:00Z", "from": OLD, "stale": False,
+                                              "skip": ""}
+    assert pu.bootstrap_state(agent, "2.4.0")["stale"] is True
+    (agent / pu.ADOPT_FILE).write_text(json.dumps({"v": 1, "skip": "patronai-2.3.0-b2"}))
+    assert pu.bootstrap_state(agent, NEW)["skip"] == "patronai-2.3.0-b2"
+    (agent / pu.ADOPT_FILE).write_text(json.dumps({"v": 1, "skip": "cowork-1.0.0"}))
+    assert pu.bootstrap_state(agent, NEW)["skip"] == ""
+
+
+def _decoy_copies(tmp_path: Path, agent: Path) -> list[str]:
+    """Folders that are not a pre-bootstrap copy of `agent`, all inside tmp_path."""
+    elsewhere = tmp_path / "elsewhere" / "_pre_bootstrap_1700000000"
+    elsewhere.mkdir(parents=True)
+    named_badly = agent / "_pre_bootstrap_x"
+    named_badly.mkdir()
+    a_backup = agent / "_backup_2.2.4_1700000000_decoy"
+    a_backup.mkdir()
+    link = agent / "_pre_bootstrap_1700000001"
+    link.symlink_to(tmp_path / "elsewhere", target_is_directory=True)
+    return [str(elsewhere), str(named_badly), str(a_backup), str(link), str(agent), str(agent / ".."),
+            f"{agent}/_pre_bootstrap_1/../../elsewhere", ""]
+
+
+def test_bootstrap_state_never_names_a_folder_that_isnt_a_copy(tmp_path):
+    agent = _staged(tmp_path)
+    for decoy in _decoy_copies(tmp_path, agent):
+        (agent / pu.BOOTSTRAP_FILE).write_text(json.dumps({"v": 1, "version": NEW, "from": OLD, "backup": decoy,
+                                                           "since": "2027-01-20T21:00:00Z"}))
+        assert pu.bootstrap_state(agent, NEW)["backup"] == "", decoy
+
+
+def test_a_failed_install_is_no_marker(tmp_path):
+    agent = _staged(tmp_path)
+    (agent / pu.BOOTSTRAP_FILE).write_text(json.dumps({"v": 1, "failed": "no_backup", "version": NEW,
+                                                       "at": "2027-01-20T21:00:00Z"}))
+    assert pu.bootstrap_state(agent, NEW)["marker"] is False
+
+
+def test_drop_copy_deletes_a_copy_and_nothing_else(tmp_path):
+    agent = _staged(tmp_path)
+    copy = Path(pu.bootstrap_install(agent, "unix", NOW)["backup"])
+    decoys = _decoy_copies(tmp_path, agent)
+    for decoy in decoys:
+        assert pu.drop_copy(agent, decoy)["removed"] is False, decoy
+    assert (tmp_path / "elsewhere" / "_pre_bootstrap_1700000000").is_dir()
+    assert (agent / "_pre_bootstrap_x").is_dir() and (agent / "_backup_2.2.4_1700000000_decoy").is_dir()
+    assert (agent / "_pre_bootstrap_1700000001").is_symlink() and (agent / "heartbeat.sh").is_file()
+    assert pu.drop_copy(agent, str(copy)) == {"ok": True, "removed": True}
+    assert not copy.exists()
+    assert pu.drop_copy(agent, str(copy)) == {"ok": True, "removed": False}
+
+
+def test_bootstrap_end_forgets_the_marker_and_with_drop_its_copy(tmp_path):
+    agent = _staged(tmp_path)
+    copy = Path(pu.bootstrap_install(agent, "unix", NOW)["backup"])
+    (agent / pu.STAGE_DIR).mkdir()
+    assert pu.bootstrap_end(agent, drop=False, skip=None) == {"ok": True, "dropped": False}
+    assert copy.is_dir() and not (agent / pu.BOOTSTRAP_FILE).exists() and not (agent / pu.STAGE_DIR).exists()
+    (agent / pu.BOOTSTRAP_FILE).write_text(json.dumps({"v": 1, "version": NEW, "backup": str(copy)}))
+    assert pu.bootstrap_end(agent, drop=True, skip="patronai-2.3.0-b2") == {"ok": True, "dropped": True}
+    assert not copy.exists()
+    assert json.loads((agent / pu.ADOPT_FILE).read_text()) == {"v": 1, "skip": "patronai-2.3.0-b2"}
+    assert pu.bootstrap_end(agent, drop=False, skip="../x") == {"ok": False, "reason": "bad_arguments"}
+
+
+def test_bootstrap_end_with_a_marker_naming_a_decoy_drops_nothing(tmp_path):
+    agent = _staged(tmp_path)
+    for decoy in _decoy_copies(tmp_path, agent):
+        (agent / pu.BOOTSTRAP_FILE).write_text(json.dumps({"v": 1, "version": NEW, "backup": decoy}))
+        assert pu.bootstrap_end(agent, drop=True, skip=None)["dropped"] is False
+    assert (tmp_path / "elsewhere" / "_pre_bootstrap_1700000000").is_dir() and (agent / "heartbeat.sh").is_file()
+
+
+def _current_doc(**changes) -> dict:
+    doc = {"release": "patronai-2.2.4-b1", "version": "2.2.4", "build": 1, "release_json_url": LINK,
+           "release_json_sig_url": LINK, "download_url": LINK}
+    doc.update(changes)
+    return doc
+
+
+@pytest.mark.parametrize("changes", [{}, {"update_available": False}, {"auto_update_enabled": False},
+                                     {"halt": True}])
+def test_offer_passes_current_on_whatever_the_offer(changes):
+    plan = pu.offer(json.dumps({**_answer(), **changes, "current": _current_doc()}))
+    assert plan["current"] == _current_doc()
+
+
+@pytest.mark.parametrize("bad", [{"release": "cowork-1"}, {"version": "2.2"}, {"build": 0}, {"build": True},
+                                 {"download_url": "ftp://x"}, {"release_json_url": None}])
+def test_offer_drops_a_current_of_the_wrong_shape(bad):
+    assert "current" not in pu.offer(json.dumps({**_answer(), "current": _current_doc(**bad)}))
+    assert "current" not in pu.offer(json.dumps({**_answer(), "current": "patronai-2.2.4-b1"}))
+
+
+def test_offer_without_an_answer_has_no_current():
+    assert "current" not in pu.offer(json.dumps({"api": 1, "relay": "hub_unreachable", "current": _current_doc()}))
+
+
+@pytest.mark.parametrize("argv", [
+    ["bootstrap-stage", "--state-dir", "x", "--os", "unix"], ["bootstrap-stage", "--bundle", "b", "--os", "unix"],
+    ["bootstrap-install", "--os", "unix"], ["bootstrap-install", "--state-dir", "x", "--os", "unix", "--now", "soon"],
+    ["bootstrap-state", "--state-dir", "x"], ["drop-copy", "--state-dir", "x"],
+])
+def test_bootstrap_commands_need_their_arguments(argv):
+    assert _one(*argv)["ok"] is False
+
+
+def test_bootstrap_commands_refuse_an_unknown_os(tmp_path):
+    agent, bundle = _bootstrapping(tmp_path)
+    assert _one("bootstrap-stage", "--bundle", str(bundle), "--state-dir", str(agent), "--os", "plan9")["ok"] is False
+    assert _one("bootstrap-install", "--state-dir", str(agent), "--os", "plan9")["ok"] is False

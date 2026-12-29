@@ -1,7 +1,7 @@
 # =============================================================
 # FILE: src/store/agent_store.py
-# VERSION: 2.1.0
-# UPDATED: 2026-07-21
+# VERSION: 2.2.0
+# UPDATED: 2026-12-29
 # OWNER: Giggso Inc (Ravi Venugopal)
 # PURPOSE: S3-backed catalog for agent delivery packages.
 #          Generates tokens, bcrypt-hashes OTPs, uploads packages,
@@ -30,6 +30,10 @@
 #                       with the same 7-day TTL, and nothing re-pushes a fresh
 #                       one down to the laptop once it expires — every agent
 #                       got stuck 403-ing forever with no self-recovery path.
+#   v2.2.0  2026-12-29  write_url_bundle's update fields follow
+#                       agent_update_relay.legacy_offer: with Raven Hub settings
+#                       the old path offers only what the Hub allows (auto-update
+#                       Phase 8, raven-enterprise design.md slice 5).
 # =============================================================
 
 import json
@@ -288,10 +292,13 @@ class AgentStore(BaseStore):
         itself (the agent already has that one and we don't want a chicken-and-egg).
 
         Also folds in self-update fields (update_available / latest_agent_version /
-        update_bundle_url / update_bundle_sha256) when the org has opted in AND
-        the published version is strictly newer than what this token's last
-        heartbeat reported — an up-to-date agent has no reason to hold a
-        presigned download URL, used or not.
+        update_bundle_url / update_bundle_sha256) when the published version is
+        strictly newer than what this token's last heartbeat reported — an
+        up-to-date agent has no reason to hold a presigned download URL, used or
+        not — and agent_update_relay.legacy_offer allows it: with Raven Hub
+        settings only what the Hub's relay/legacy allows, with the Hub's opt-in;
+        without them when the org has opted in, and never in signed mode
+        (auto-update Phase 8).
         """
         urls = self.get_presigned_urls(token, os_type)
         if not urls:
@@ -313,20 +320,20 @@ class AgentStore(BaseStore):
         }
         try:
             update_settings = self.get_update_settings()
-            if update_settings.get("auto_update_enabled") and update_settings.get("latest_agent_version"):
+            if update_settings.get("latest_agent_version"):
+                # Imported here, not at the top: a src/ module, imported as the API imports it.
+                import agent_update_relay
                 heartbeat = self.get_heartbeat(token) or {}
                 current_version = str(heartbeat.get("agent_version") or "")
                 latest_version  = str(update_settings["latest_agent_version"])
-                if _version_tuple(latest_version) > _version_tuple(current_version):
-                    bundle_key = update_settings.get("bundle_key_windows") if os_type == "windows" \
-                        else update_settings.get("bundle_key_unix")
-                    bundle_sha = update_settings.get("bundle_sha256_windows") if os_type == "windows" \
-                        else update_settings.get("bundle_sha256_unix")
-                    if bundle_key:
-                        bundle["update_available"]       = True
-                        bundle["latest_agent_version"]   = latest_version
-                        bundle["update_bundle_url"]       = self.get_artifact_url(bundle_key)
-                        bundle["update_bundle_sha256"]    = bundle_sha or ""
+                decision = agent_update_relay.legacy_offer(
+                    self, token, os_type=os_type, settings=update_settings, heartbeat_version=current_version,
+                    newer=_version_tuple(latest_version) > _version_tuple(current_version))
+                if decision["offer"]:
+                    bundle["update_available"]       = True
+                    bundle["latest_agent_version"]   = decision["version"]
+                    bundle["update_bundle_url"]       = self.get_artifact_url(decision["bundle_key"])
+                    bundle["update_bundle_sha256"]    = decision["sha256"]
         except Exception as e:
             # Self-update is a bonus on top of the URL-refresh bundle - a
             # failure here must never stop the heartbeat/scan URLs (the

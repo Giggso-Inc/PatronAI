@@ -1,7 +1,7 @@
 # =============================================================
 # FILE: dashboard/ui/tabs/deploy_agents.py
-# VERSION: 1.4.0
-# UPDATED: 2026-12-28
+# VERSION: 1.5.0
+# UPDATED: 2026-12-29
 # OWNER: Giggso Inc
 # PURPOSE: Streamlit admin tab for generating OTP-locked agent
 #          installer packages. Shows live status table from S3.
@@ -13,6 +13,8 @@
 #   v1.1.0  2026-04-19  S3 prefix update — paths now via AgentStore constant
 #   v1.3.0  2026-04-20  authorized_domains field in generate form (per-user whitelist)
 #   v1.4.0  2026-12-28  Publish button disabled in signed mode (PATRONAI_SIGNED_MODE).
+#   v1.5.0  2026-12-29  With Raven Hub settings the Hub's update settings show read-only
+#                       and the org toggle is off-limits (auto-update Phase 8, D10).
 # =============================================================
 
 import os
@@ -208,17 +210,26 @@ def _render_auto_update_section() -> None:
 
     settings = store.get_update_settings()
     current_version = settings.get("latest_agent_version") or "(none published yet)"
+    # Auto-update Phase 8 (D10): with Raven Hub settings the Hub decides for every agent, so its
+    # settings show read-only here and this org's own toggle no longer drives anything.
+    import agent_update_relay
+    hub_managed = agent_update_relay.hub_configured()
 
     c1, c2 = st.columns([2, 1])
     with c1:
         st.markdown(f"Latest published version: **{current_version}**")
+        if hub_managed:
+            from ui.tabs.hub_update_settings import render as render_hub_settings
+            render_hub_settings(agent_update_relay.hub_settings())
         enabled = st.toggle(
             "Auto-update enabled for this org",
             value=bool(settings.get("auto_update_enabled")),
             key="auto_update_enabled_toggle",
-            help="Off = visibility only (devices log 'update available' but never apply it).",
+            disabled=hub_managed,
+            help=("Managed in the Raven Hub: this switch no longer changes anything." if hub_managed
+                  else "Off = visibility only (devices log 'update available' but never apply it)."),
         )
-        if enabled != bool(settings.get("auto_update_enabled")):
+        if not hub_managed and enabled != bool(settings.get("auto_update_enabled")):
             settings["auto_update_enabled"] = enabled
             if store.set_update_settings(settings):
                 st.success("Updated.")

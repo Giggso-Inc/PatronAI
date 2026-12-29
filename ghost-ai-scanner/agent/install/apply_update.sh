@@ -17,6 +17,14 @@
 #      check fails (the release is then blocked on this machine);
 #   6. reports switched, failed or rolled_back through the server, which relays it to the Raven Hub.
 #
+# THE BOOTSTRAP (auto-update Phase 8, raven-enterprise design.md slice 6). On a machine that came from today's updater,
+# heartbeat.sh installed this updater and left bootstrap.json naming the pre-bootstrap copy (today's apply_update.sh
+# and the scripts before the bootstrap). With no signed release in its state, this updater checks the installed files
+# against the release the server passes on as `current` (adopt): if they match it keeps the release in probation as
+# the bootstrap; if not, it puts the pre-bootstrap copy back and reports rolled_back bootstrap:selfcheck. A failed
+# probation puts that copy back too (bootstrap:health:<signal>); a passed one deletes it. While the bootstrap is in
+# probation no other release is taken. A fresh install with no copy is only checked, and a mismatch reported once.
+#
 # The bundle carries this script, patronai_update.py and the module too, so the updater updates itself.
 # config.json, the *_url files, hub_base_url, authorized_domains, agent.log, the key file and the state files
 # are never switched or rolled back. pending_update.json (written by heartbeat.sh for old updaters) is ignored.
@@ -33,6 +41,7 @@ PY="python3"
 BACKUP_PREFIX="_backup_"
 KEEP_BACKUPS=3
 LOCK_STALE_S=7200
+KEYS_NAME="agent-trusted-keys.json"   # merged, never switched: left out of adopt's comparison
 HEARTBEAT_RETRY_S="${PATRONAI_HEARTBEAT_RETRY_S:-10}"
 
 [ -f "$CONFIG" ] || exit 0
@@ -243,7 +252,7 @@ finish_interrupted_switch() {
 # --- Step 3: probation. Returns 0 when it rolled a release back (the run then stops). -------------------------
 watch_probation() {
   local state since="" result healthy="" signal="" counts heartbeats="" scans="" verdict="" release="" version=""
-  local restore="" reason="" back=""
+  local restore="" reason="" back="" spare="" was_bootstrap=""
   state="$(core state)"
   jfields "$state" since state.probation.since
   [ -n "$since" ] || return 1
@@ -255,15 +264,85 @@ watch_probation() {
   case "$heartbeats" in ''|*[!0-9]*) heartbeats=0 ;; esac
   case "$scans" in ''|*[!0-9]*) scans=0 ;; esac
   jfields "$(core probation --healthy "$healthy" --signal "$signal" --heartbeats-ok "$heartbeats" --scans "$scans")" \
-    verdict verdict release release version version restore restore reason reason
+    verdict verdict release release version version restore restore reason reason spare spare was_bootstrap bootstrap
+  if [ "$verdict" = "pass" ] && [ "$was_bootstrap" = "1" ]; then
+    # Known-good: the pre-bootstrap copy goes. Below the bootstrap is a reinstall (E6).
+    helper drop-copy --state-dir "$STATE_DIR" --path "$spare" >/dev/null
+    _log bootstrap_known_good release "$release"
+  fi
   [ "$verdict" = "fail" ] || return 1
   back="$(tr -d '[:space:]' < "$restore/agent_version.txt" 2>/dev/null)"
   if put_back "$restore"; then
     _log update_rolled_back from "$version" to "$back" reason "$reason"
     report rolled_back "$release" "$version" "$back" "$reason"
+    # A failed bootstrap: today's updater and scripts are back, so its copy has done its job.
+    case "$reason" in bootstrap:*) helper drop-copy --state-dir "$STATE_DIR" --path "$restore" >/dev/null ;; esac
   else
     report failed "$release" "$version" "$back" "$reason"
   fi
+  return 0
+}
+
+# --- Step 4a: the self-check of an install with no signed release yet (Phase 8 D6, D7). -------------------------
+# $1 is the plan. Sets UNDONE when it put the pre-bootstrap copy back (today's updater is then installed again).
+adopt_current() {
+  local cur_release="" cur_version="" cur_json="" cur_sig="" cur_zip="" marker="" backup="" since="" from="" skip=""
+  local stale="" verdict="" reason="" in_prob="" dir zip_name="bundle-unix.zip" back=""
+  local -a args=()
+  UNDONE=""
+  jfields "$1" cur_release current.release cur_version current.version cur_json current.release_json_url \
+    cur_sig current.release_json_sig_url cur_zip current.download_url
+  [ -n "$cur_release" ] && [ "$cur_version" = "$LOCAL_VERSION" ] || return 0
+  jfields "$(helper bootstrap-state --state-dir "$STATE_DIR" --version "$LOCAL_VERSION")" \
+    marker marker backup backup since since from from skip skip stale stale
+  if [ "$stale" = "1" ]; then      # the install that marker named didn't stay
+    helper bootstrap-end --state-dir "$STATE_DIR" --drop-copy >/dev/null
+    backup=""; since=""; from=""
+  fi
+  [ "$skip" = "$cur_release" ] && return 0
+  dir="$TMP_DIR/adopt"
+  mkdir -p "$dir" || return 0
+  if ! fetch "$cur_json" "$dir/release.json" || ! fetch "$cur_sig" "$dir/release.json.sig" \
+      || ! fetch "$cur_zip" "$dir/$zip_name"; then
+    _log update_failed reason download_failed target "$LOCAL_VERSION"
+    report failed "$cur_release" "$LOCAL_VERSION" "$LOCAL_VERSION" "download_failed" once
+    return 0
+  fi
+  args=(--release-json "$dir/release.json" --sig "$dir/release.json.sig" --version "$LOCAL_VERSION"
+        --file "$zip_name=$dir/$zip_name" --root "$AGENT_DIR" --skip "$KEYS_NAME")
+  if [ -n "$backup" ] && [ -n "$since" ]; then
+    args+=(--backup "$backup" --since "$since")
+  fi
+  jfields "$(core adopt ${args[@]+"${args[@]}"})" verdict verdict reason reason in_prob in_probation
+  rm -rf "$dir"
+  case "$verdict" in
+    adopted)
+      helper bootstrap-end --state-dir "$STATE_DIR" >/dev/null      # the copy stays: probation's way back
+      _log update_adopted release "$cur_release" version "$LOCAL_VERSION" probation "$in_prob"
+      report switched "$cur_release" "${from:-$LOCAL_VERSION}" "$LOCAL_VERSION" "" ;;
+    already)
+      helper bootstrap-end --state-dir "$STATE_DIR" >/dev/null ;;
+    unverified|refused)
+      [ -n "$reason" ] || reason="check_failed"
+      if [ -n "$backup" ]; then
+        # D7: what failed includes this updater, so the files from before the bootstrap go back.
+        back="$(tr -d '[:space:]' < "$backup/agent_version.txt" 2>/dev/null)"
+        [ -n "$back" ] || back="$from"
+        core block --release "$cur_release" >/dev/null
+        if put_back "$backup"; then
+          _log update_rolled_back from "$LOCAL_VERSION" to "$back" reason "bootstrap:selfcheck" detail "$reason"
+          report rolled_back "$cur_release" "$LOCAL_VERSION" "$back" "bootstrap:selfcheck"
+          helper bootstrap-end --state-dir "$STATE_DIR" --drop-copy >/dev/null
+        else
+          report failed "$cur_release" "$LOCAL_VERSION" "$back" "bootstrap:selfcheck"
+        fi
+        UNDONE=1
+      else
+        _log update_failed reason "$reason" target "$LOCAL_VERSION"
+        helper bootstrap-end --state-dir "$STATE_DIR" --skip "$cur_release" >/dev/null
+        report failed "$cur_release" "$LOCAL_VERSION" "$LOCAL_VERSION" "$reason" once
+      fi ;;
+  esac
   return 0
 }
 
@@ -363,12 +442,23 @@ main() {
 
   # 4. The check, relayed to the Hub by the server.
   local installed_release="" query answer plan act="" window="" deadline="" past="" json_url="" sig_url="" zip_url=""
+  local bootstrap_in_probation=""
   local offered_release="" offered_version="" verdict ok="" why_not="" switch_now=""
   jfields "$(core state)" installed_release state.release
   query="api=1&device_id=$DEVICE_ID&current_version=$LOCAL_VERSION&os=$(platform_name)"
   case "$installed_release" in patronai-*) query="$query&release=$installed_release" ;; esac
   answer="$(server_get "/agent/update-check?$query")" || exit 0      # an old server answers 404
   plan="$(printf '%s' "$answer" | helper offer)"
+  # 4a. No signed release yet: check this install against the server's `current`, offer or not.
+  if [ -z "$installed_release" ]; then
+    adopt_current "$plan"
+    send_reports
+    [ -n "$UNDONE" ] && exit 0
+  fi
+  # While the bootstrap is in probation no other release is taken: one failing later would restore the bootstrap,
+  # not today's updater, and the Hub would not see the bootstrap undone (D-790).
+  jfields "$(core state)" bootstrap_in_probation state.probation.bootstrap
+  [ "$bootstrap_in_probation" = "1" ] && exit 0
   jfields "$plan" act act window window deadline deadline past past_deadline json_url release_json_url \
     sig_url release_json_sig_url zip_url download_url offered_release release offered_version version
   [ "$act" = "1" ] || exit 0

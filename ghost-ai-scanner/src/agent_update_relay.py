@@ -1,7 +1,7 @@
 # =============================================================
 # FILE: src/agent_update_relay.py
-# VERSION: 1.0.0
-# UPDATED: 2026-12-28
+# VERSION: 1.3.0
+# UPDATED: 2026-12-29
 # OWNER: Giggso Inc
 # PURPOSE: Relay a PatronAI machine's signed-update check and its update
 #          results to the Raven Hub (auto-update Phase 7, slice 4; Odoo task
@@ -32,11 +32,28 @@
 #          - LOGS carry the token's first 8 characters, the device ID, the
 #            outcome and the Hub's HTTP status: never the install token,
 #            the server token, a link or a storage key.
+#          - THE OLD PATH (auto-update Phase 8, raven-enterprise design.md
+#            slice 5). Today's updater takes the update fields of urls.json.
+#            legacy_offer() decides them for AgentStore.write_url_bundle:
+#            with Hub settings it asks /api/v1/agent/relay/legacy and offers
+#            only what the Hub allows (the bootstrap only as the Hub's own
+#            mirrored bundle key), with the Hub's opt-in; without them,
+#            today's rule, or nothing in signed mode (PATRONAI_SIGNED_MODE).
+#            fetch_settings()/hub_settings() read /api/v1/agent/relay/settings
+#            for the 15-minute re-mint (agent_url_refresh) and the Deploy
+#            Agents tab's read-only view. A relayed bootstrap undo re-mints
+#            that token's urls.json at once (D5, decision D-797).
+#          - `current` (Phase 8 D6): a machine with no signed release yet
+#            gets the Hub's mirrored release of exactly its version, with
+#            15-minute links for its bundle, to check itself against.
 # ENV:
 #   RAVEN_HUB_BASE_URL  the Hub's root; else RAVEN_HUB_URL (both name it)
 #   RAVEN_SERVER_TOKEN  the Hub's server token for this org's PatronAI
 # AUDIT LOG:
 #   v1.0.0  2026-12-28  Initial — update check and report relay.
+#   v1.1.0  2026-12-29  The old path asks the Hub; the Hub's settings (Phase 8).
+#   v1.2.0  2026-12-29  The check passes the Hub's `current` on, with links (Phase 8 D6).
+#   v1.3.0  2026-12-29  A relayed bootstrap undo re-mints the token's urls.json (D-797).
 # =============================================================
 from __future__ import annotations
 
@@ -69,6 +86,13 @@ WINDOWS_BUNDLE = "bundle-windows.zip"
 UNIX_BUNDLE = "bundle-unix.zip"
 HEARTBEAT_PATH = "/api/v1/agent/relay/heartbeat"
 REPORT_PATH = "/api/v1/agent/relay/report"
+LEGACY_PATH = "/api/v1/agent/relay/legacy"
+SETTINGS_PATH = "/api/v1/agent/relay/settings"
+SETTINGS_TTL_SECONDS = 300
+SETTINGS_RETRY_SECONDS = 60
+OLD_PATH_OFFERS = ("unsigned", "bootstrap")  # the Hub's reasons that come with offer: true
+# scripts/build_agent_update_bundle.SIGNED_MODE_ENV (tests/unit/test_agent_old_path.py checks the two agree).
+SIGNED_MODE_ENV = "PATRONAI_SIGNED_MODE"
 SERVER_TOKEN_HEADER = "X-Raven-Server-Token"
 REPORT_STATUSES = ("switched", "failed", "rolled_back")  # never `staged`: products don't stage (D6)
 
@@ -82,9 +106,12 @@ _NEXT_CHECK_RANGE = (60, 7 * 24 * 3600)
 _WINDOWS_NAMES = ("windows",)
 _UNIX_NAMES = ("linux", "macos", "mac", "darwin")
 _THROTTLE_KEEP = 10000
+_REASON_RE = re.compile(r"^[a-z_]{1,40}$")
+_COHORT_RE = re.compile(r"^[a-z_]{1,20}$")
 
 _last_check: dict[str, float] = {}
 _last_check_lock = threading.Lock()
+_settings_cache: dict[str, tuple[float, dict | None]] = {}
 
 
 class RelayProblem(Exception):
@@ -161,6 +188,17 @@ def _throttle(token: str, now: Optional[float] = None) -> None:
         _last_check[token] = now
 
 
+def hub_configured() -> bool:
+    """The Hub's root and this server's token are both set."""
+    hub = (os.environ.get("RAVEN_HUB_BASE_URL") or os.environ.get("RAVEN_HUB_URL") or "").strip()
+    return bool(hub and (os.environ.get("RAVEN_SERVER_TOKEN") or "").strip())
+
+
+def signed_mode() -> bool:
+    """True unless PATRONAI_SIGNED_MODE is unset, empty or "legacy", as build_agent_update_bundle reads it."""
+    return (os.environ.get(SIGNED_MODE_ENV) or "").strip().lower() not in ("", "legacy")
+
+
 def _hub_settings() -> tuple[str, str]:
     """The Hub's root (RAVEN_HUB_BASE_URL, else RAVEN_HUB_URL, S4-1) and the server token."""
     hub = (os.environ.get("RAVEN_HUB_BASE_URL") or os.environ.get("RAVEN_HUB_URL") or "").strip().rstrip("/")
@@ -190,6 +228,21 @@ def _post(hub: str, server_token: str, path: str, body: dict[str, Any]) -> reque
     status = resp.status_code
     if status == 409:
         raise RelayProblem("device_conflict", status)
+    if 400 <= status < 500:
+        raise RelayProblem("hub_refused", status)
+    if not 200 <= status < 300:
+        raise RelayProblem("hub_unreachable", status)
+    return resp
+
+
+def _get(hub: str, server_token: str, path: str) -> requests.Response:
+    """The Hub's 2xx answer to a GET; otherwise a RelayProblem. Same rules as _post."""
+    try:
+        resp = requests.get(f"{hub}{path}", headers={SERVER_TOKEN_HEADER: server_token},
+                            timeout=TIMEOUT_SECONDS, allow_redirects=False)
+    except requests.RequestException:
+        raise RelayProblem("hub_unreachable") from None
+    status = resp.status_code
     if 400 <= status < 500:
         raise RelayProblem("hub_refused", status)
     if not 200 <= status < 300:
@@ -318,6 +371,17 @@ def _offer(answer: dict[str, Any], store, bundle: str) -> dict[str, Any]:
     return {key: value for key, value in reply.items() if value is not None}
 
 
+def _current(answer: dict[str, Any], store, bundle: str) -> dict[str, Any] | None:
+    """The mirrored release of the machine's own version, with links, for its self-check (D6)."""
+    current = answer.get("current")
+    if current is None:
+        return None
+    links = _links(current, store, bundle)
+    return {"release": links["release"], "build": links["build"], "version": links["latest_version"],
+            "release_json_url": links["release_json_url"], "release_json_sig_url": links["release_json_sig_url"],
+            "download_url": links["download_url"]}
+
+
 def check(store, token: str, meta: dict, *, device_id: Any, version: Any, build: Any, os_name: Any,
           release: Any) -> dict[str, Any]:
     """The update-check answer for an `api=1` updater whose token is known. Never raises; a problem
@@ -332,9 +396,13 @@ def check(store, token: str, meta: dict, *, device_id: Any, version: Any, build:
         user = _email(meta)
         answer = _json_object(_post(hub, server_token, HEARTBEAT_PATH,
                                     heartbeat_body(canonical, user, version, build, os_name, release)))
-        reply = _offer(answer, store, bundle_for(os_name, meta))
-        log.info("agent_update_relay check token=%s... device_id=%s outcome=ok offer=%s",
-                 token[:8], canonical, reply["update_available"])
+        bundle = bundle_for(os_name, meta)
+        reply = _offer(answer, store, bundle)
+        current = _current(answer, store, bundle)
+        if current is not None:
+            reply["current"] = current
+        log.info("agent_update_relay check token=%s... device_id=%s outcome=ok offer=%s current=%s",
+                 token[:8], canonical, reply["update_available"], current is not None)
         return reply
     except RelayProblem as problem:
         log.warning("agent_update_relay check token=%s... device_id=%s outcome=%s hub_status=%s",
@@ -382,8 +450,160 @@ def report(store, token: str, meta: dict, *, device_id: Any, last_update: dict[s
               {"product": PRODUCT, "device_id": canonical, "user": user, "last_update": last_update})
         log.info("agent_update_relay report token=%s... device_id=%s status=%s outcome=ok",
                  token[:8], canonical, last_update.get("status"))
+        if last_update.get("status") == "rolled_back" and str(last_update.get("reason") or "").startswith("bootstrap:"):
+            _remint_after_undo(store, token, meta)
         return {"api": RELAY_API, "relayed": True, "reason": None}
     except RelayProblem as problem:
         log.warning("agent_update_relay report token=%s... device_id=%s status=%s outcome=%s hub_status=%s",
                     token[:8], canonical, last_update.get("status"), problem.code, problem.http_status)
         return {"api": RELAY_API, "relayed": False, "reason": problem.code}
+
+
+def _remint_after_undo(store, token: str, meta: dict) -> None:
+    """A machine's own bootstrap undo is no old-path state change, so the urls.json minted ahead for it
+    would still offer the bootstrap it undid, and today's updater would install it again. The Hub has
+    just recorded the undo, so a bundle written now carries no offer (`undone`, D5). Never raises: the
+    report is relayed whatever happens here."""
+    try:
+        written = store.write_url_bundle(token, str(meta.get("os_type") or "mac")) is True
+    except Exception:  # noqa: BLE001 - the daily re-mint tries again
+        written = False
+    if written:
+        log.info("agent_update_relay report token=%s... urls.json re-minted after a bootstrap undo", token[:8])
+    else:
+        log.warning("agent_update_relay report token=%s... urls.json not re-minted after a bootstrap undo",
+                    token[:8])
+
+
+# ── the old path (auto-update Phase 8) ───────────────────────────────────────
+
+def _no(reason: str) -> dict[str, Any]:
+    return {"offer": False, "reason": reason, "version": None, "bundle_key": None, "sha256": ""}
+
+
+def _names_the_bundle(bootstrap: Any, key: str, platform: str) -> bool:
+    """`key` is the mirrored bundle the Hub recorded as the bootstrap's, for this platform (D2)."""
+    if not isinstance(bootstrap, dict) or not isinstance(bootstrap.get("release"), str) \
+            or not _RELEASE_RE.match(bootstrap["release"]):
+        return False
+    package = bootstrap.get("package")
+    name = WINDOWS_BUNDLE if platform == "windows" else UNIX_BUNDLE
+    return (isinstance(package, dict) and package.get(platform) == key
+            and key == f"{RELEASE_FOLDER}/{bootstrap['release']}/{name}")
+
+
+def legacy_offer(store, token: str, *, os_type: Any, settings: dict[str, Any], heartbeat_version: Any,
+                 newer: bool) -> dict[str, Any]:
+    """Whether this token's urls.json carries the old path's update, and which: `{offer, reason, version,
+    bundle_key, sha256}`. `settings` is _updates/settings.json; `newer` says its version is above the
+    token's last heartbeat. Never raises: a problem is no offer, with the problem as `reason`."""
+    platform = "windows" if str(os_type or "").strip().lower() == "windows" else "unix"
+    latest = settings.get("latest_agent_version") if isinstance(settings, dict) else None
+    key = settings.get(f"bundle_key_{platform}") if isinstance(settings, dict) else None
+    if not isinstance(latest, str) or not latest or not isinstance(key, str) or not key:
+        return _no("nothing_published")
+    if not newer:
+        return _no("current")
+    sha = settings.get(f"bundle_sha256_{platform}")
+    yes = {"offer": True, "version": latest, "bundle_key": key, "sha256": sha if isinstance(sha, str) else ""}
+    if not hub_configured():
+        if signed_mode():
+            return _no("signed_mode")  # D3: no Hub, no old path in signed mode
+        if settings.get("auto_update_enabled") is not True:
+            return _no("auto_update_off")
+        return {**yes, "reason": "no_hub"}  # today's rule
+    short = token[:8]
+    try:
+        meta = read_meta(store, token)
+        if meta is None:
+            raise RelayProblem("unknown_token")
+        hub, server_token = _hub_settings()
+        body: dict[str, Any] = {"product": PRODUCT, "user": _email(meta), "offered": latest}
+        if isinstance(heartbeat_version, str) and _VERSION_RE.match(heartbeat_version.strip()):
+            body["version"] = heartbeat_version.strip()
+        device_id = canonical_device_id(meta.get("device_id"))
+        if device_id:
+            body["device_id"] = device_id  # bound: this machine has used the signed path (D5)
+        answer = _json_object(_post(hub, server_token, LEGACY_PATH, body))
+        reason = answer.get("reason")
+        if not isinstance(reason, str) or not _REASON_RE.match(reason):
+            raise RelayProblem("bad_reply")
+        offer = answer.get("offer") is True
+        if offer and reason not in OLD_PATH_OFFERS:
+            raise RelayProblem("bad_reply")
+        if offer and answer.get("auto_update") is not True:
+            offer, reason = False, "auto_update_off"
+        if offer and reason == "unsigned" and signed_mode():
+            offer, reason = False, "signed_mode"
+        if offer and reason == "bootstrap" and not _names_the_bundle(answer.get("bootstrap"), key, platform):
+            offer, reason = False, "package_mismatch"
+    except RelayProblem as problem:
+        log.warning("agent_update_relay legacy token=%s... outcome=%s hub_status=%s", short, problem.code,
+                    problem.http_status)
+        return _no(problem.code)
+    log.info("agent_update_relay legacy token=%s... outcome=ok reason=%s offer=%s", short, reason, offer)
+    return {**yes, "reason": reason} if offer else _no(reason)
+
+
+# ── the Hub's settings, read-only (D10) ──────────────────────────────────────
+
+def _view(data: dict[str, Any]) -> dict[str, Any]:
+    """The settings as the Deploy Agents tab shows them; a field of the wrong kind is a bad reply."""
+    if not isinstance(data.get("auto_update"), bool):
+        raise RelayProblem("bad_reply")
+    hours = data.get("deadline_hours")
+    if hours is not None and (not isinstance(hours, int) or isinstance(hours, bool) or hours < 0):
+        raise RelayProblem("bad_reply")
+    cohort = data.get("cohort")
+    if cohort is not None and (not isinstance(cohort, str) or not _COHORT_RE.match(cohort)):
+        raise RelayProblem("bad_reply")
+    old = data.get("old_path")
+    if not isinstance(old, dict):
+        raise RelayProblem("bad_reply")
+    bootstrap = old.get("bootstrap")
+    if bootstrap is not None:
+        if not isinstance(bootstrap, dict) or not isinstance(bootstrap.get("release"), str) \
+                or not _RELEASE_RE.match(bootstrap["release"]):
+            raise RelayProblem("bad_reply")
+        bootstrap = {"release": bootstrap["release"], "version": _short_text(bootstrap.get("version"), 40)}
+    stage = old.get("stage")
+    if stage is not None and (not isinstance(stage, int) or isinstance(stage, bool)):
+        raise RelayProblem("bad_reply")
+    return {"auto_update": data["auto_update"], "window": _window(data.get("window")), "deadline_hours": hours,
+            "cohort": cohort,
+            "old_path": {"bootstrap": bootstrap, "stage": stage, "halted": old.get("halted") is True,
+                         "stops_at": _short_text(old.get("stops_at"), 40), "closed": old.get("closed") is True}}
+
+
+def fetch_settings() -> dict[str, Any]:
+    """The Hub's update settings for PatronAI, read now; a RelayProblem when there are none to read."""
+    hub, server_token = _hub_settings()
+    return _view(_json_object(_get(hub, server_token, SETTINGS_PATH)))
+
+
+def hub_settings() -> dict[str, Any] | None:
+    """fetch_settings() kept for 5 minutes (1 minute after a failure); None without Hub settings or an
+    answer."""
+    if not hub_configured():
+        return None
+    now = time.monotonic()
+    cached = _settings_cache.get(PRODUCT)
+    if cached and now < cached[0]:
+        return cached[1]
+    try:
+        value: dict[str, Any] | None = fetch_settings()
+        ttl = SETTINGS_TTL_SECONDS
+    except RelayProblem as problem:
+        log.warning("agent_update_relay settings outcome=%s hub_status=%s", problem.code, problem.http_status)
+        value, ttl = None, SETTINGS_RETRY_SECONDS
+    _settings_cache[PRODUCT] = (now + ttl, value)
+    return value
+
+
+def old_path_fingerprint(view: dict[str, Any]) -> str:
+    """What a change of re-mints every urls.json for (D13): the opt-in and the old path's state."""
+    old = view.get("old_path") or {}
+    bootstrap = old.get("bootstrap") or {}
+    return json.dumps({"auto_update": view.get("auto_update"), "bootstrap": bootstrap.get("release"),
+                       "stage": old.get("stage"), "halted": old.get("halted"), "closed": old.get("closed")},
+                      sort_keys=True)

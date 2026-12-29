@@ -1,7 +1,7 @@
 # =============================================================
 # FILE: tests/unit/test_signed_apply_update_windows.py
-# VERSION: 1.0.0
-# UPDATED: 2026-12-28
+# VERSION: 1.1.0
+# UPDATED: 2026-12-29
 # OWNER: Giggso Inc
 # PURPOSE: Static checks of the Windows side of the signed PatronAI updater
 #          (auto-update Phase 7 slice 5b, Odoo task 20138). CI runs Linux
@@ -11,7 +11,11 @@
 #          types, the token only in a header, no redirects, every download
 #          with -UseBasicParsing; heartbeat.ps1 and scan.ps1 log UTC lines
 #          and scan.ps1 logs its upload; the installer writes the updater and
-#          gives the update task 15 minutes.
+#          gives the update task 15 minutes. Phase 8 (the bootstrap,
+#          design.md slice 6): heartbeat.ps1 stages and installs the signed
+#          updater as heartbeat.sh does; apply_update.ps1 adopts and handles
+#          the bootstrap's probation as apply_update.sh does
+#          (test_patronai_bootstrap.py runs those for real).
 # =============================================================
 from __future__ import annotations
 
@@ -75,6 +79,8 @@ def test_the_main_run_goes_in_the_same_order():
         ("Watch-Probation", "watch_probation"),
         ("/agent/update-check?", "/agent/update-check?"),
         ('Invoke-Helper @("offer")', "helper offer"),
+        ("Invoke-AdoptCurrent $planJson", 'adopt_current "$plan"'),
+        ("state.probation.bootstrap", "state.probation.bootstrap"),
         ('Invoke-Core "check"', "core check"),
         ('Invoke-Core "window"', "core window"),
         ('"--file"', "--file"),
@@ -107,14 +113,14 @@ def test_the_switch_checks_go_in_the_same_order():
 def _reasons(code: str) -> set[str]:
     known = r"(zip_invalid|bundle_incomplete|syntax_check_failed|backup_failed|install_failed|verify:updater|" \
             r"health:heartbeat|health:scan|switch_interrupted(?::journal_unreadable)?|download_failed|" \
-            r"updater_files_missing|check_failed|release_blocked|build_not_newer)"
+            r"updater_files_missing|check_failed|release_blocked|build_not_newer|bootstrap:selfcheck)"
     return set(re.findall(known, code))
 
 
 def test_the_same_reasons_and_log_types():
     assert _reasons(PS1_CODE) == _reasons(SH_CODE)
     for kind in ("update_failed", "update_success", "update_rolled_back", "scan_smoke_failed",
-                 "update_restore_failed"):
+                 "update_restore_failed", "update_adopted", "bootstrap_known_good"):
         assert kind in PS1_CODE and kind in SH_CODE, kind
 
 
@@ -218,6 +224,100 @@ def test_files_are_replaced_in_one_step_and_never_into_a_folder():
 
 def test_the_lock_is_created_exclusively():
     assert "[System.IO.FileMode]::CreateNew" in PS1 and "set -o noclobber" in SH
+
+
+# ── the bootstrap (Phase 8 slice 6) ──────────────────────────────────────────
+
+def test_adopt_checks_the_same_way():
+    ps_adopt = _body(PS1_CODE, "function Invoke-AdoptCurrent", "function Invoke-Switch")
+    sh_adopt = _body(SH_CODE, "adopt_current() {", "do_switch() {")
+    steps = [  # (PowerShell, bash), in order
+        ("current.release", "current.release"),
+        ("-ne $script:LocalVersion) { return }", '[ "$cur_version" = "$LOCAL_VERSION" ] || return 0'),
+        ('Invoke-Helper @("bootstrap-state"', "helper bootstrap-state"),
+        ('"--drop-copy"', "--drop-copy"),
+        ("download_failed", "download_failed"),
+        ('"--skip", $KeysName', '--skip "$KEYS_NAME"'),
+        ('"--backup", $backup, "--since", $since', '--backup "$backup" --since "$since"'),
+        ('Invoke-Core "adopt"', "core adopt"),
+        ('"adopted"', "adopted)"),
+        ("update_adopted", "update_adopted"),
+        ('"already"', "already)"),
+        ('Invoke-Core "block"', "core block"),
+        ("Restore-Backup $backup", 'put_back "$backup"'),
+        ('"bootstrap:selfcheck"', "bootstrap:selfcheck"),
+        ('"--skip", $cur[0]', '--skip "$cur_release"'),
+    ]
+    for text, column in ((ps_adopt, 0), (sh_adopt, 1)):
+        at, places = 0, []
+        for step in steps:
+            at = text.index(step[column], at) + 1
+            places.append(at)
+        assert places == sorted(places), column
+    assert '$KeysName     = "agent-trusted-keys.json"' in PS1 and 'KEYS_NAME="agent-trusted-keys.json"' in SH
+    assert '$zipName = "bundle-windows.zip"' in ps_adopt and "$script:Undone = $true" in ps_adopt
+
+
+def test_an_undone_bootstrap_stops_the_run_and_probation_holds_other_releases():
+    ps_main = _body(PS1_CODE, "function Invoke-Main")
+    adopt = ps_main.index("Invoke-AdoptCurrent $planJson")
+    assert ps_main.index("if (-not $installedRelease) {") < adopt
+    assert adopt < ps_main.index("Send-Reports", adopt) < ps_main.index("if ($script:Undone) { return }", adopt)
+    held = ps_main.index('if ((Get-Fields (Invoke-Core "state") @("state.probation.bootstrap"))[0] -eq "1") { return }')
+    assert held < ps_main.index('if ($plan[0] -ne "1") { return }')
+    assert '[ "$bootstrap_in_probation" = "1" ] && exit 0' in SH and '[ -n "$UNDONE" ] && exit 0' in SH
+
+
+def test_probation_drops_the_pre_bootstrap_copy_as_bash_does():
+    ps_watch = _body(PS1_CODE, "function Watch-Probation", "function Invoke-AdoptCurrent")
+    sh_watch = _body(SH_CODE, "watch_probation() {", "adopt_current() {")
+    assert '"spare", "bootstrap")' in ps_watch and "spare spare was_bootstrap bootstrap" in sh_watch
+    assert 'if ($verdict[0] -eq "pass" -and $verdict[6] -eq "1") {' in ps_watch
+    assert '"drop-copy", "--state-dir", $StateDir, "--path", $verdict[5]' in ps_watch
+    assert 'if ($verdict[4] -like "bootstrap:*") { $null = Invoke-Helper @("drop-copy", "--state-dir", $StateDir, ' \
+           '"--path", $verdict[3]) }' in ps_watch
+    restored = ps_watch.index("if (Restore-Backup $verdict[3]) {")
+    assert restored < ps_watch.index('-like "bootstrap:*"') < ps_watch.index("} else {", restored)
+    assert sh_watch.count("helper drop-copy") == 2 and "bootstrap_known_good" in sh_watch
+
+
+HB_PS1_RAW = (INSTALL / "heartbeat.ps1").read_bytes()
+HB_PS1 = HB_PS1_RAW.decode("utf-8")
+HB_SH = (INSTALL / "heartbeat.sh").read_text(encoding="utf-8")
+
+
+def _step0(text: str) -> str:
+    return text[text.index("# 0. The bootstrap"):text.index("# 1. Refresh URLs")]
+
+
+def test_heartbeat_ps1_stages_and_installs_as_heartbeat_sh():
+    step = _step0(HB_PS1)
+    assert HB_PS1.index("if (-not (Test-Path $ConfigPath)) { exit 0 }") < HB_PS1.index("# 0. The bootstrap")
+    assert step.isascii()
+    code = _code(step)
+    assert "[Math]::Min(400, $PaBytes.Length)" in code and '-notmatch "Signed releases only"' in code
+    assert "Get-Command python -CommandType Application" in code and "python3" not in code
+    assert '-Filter "patronai-update-extract-*"' in code and "$env:TEMP" in code
+    assert code.count("-band $PaLink") == 2, "a junction is never followed, as bash skips a link"
+    stage, install = code.index("bootstrap-stage --bundle"), code.index("bootstrap-install --state-dir")
+    assert stage < install and code.count("--os windows") == 2
+    assert 'Join-Path $AgentDir "_bootstrap_stage"' in code
+    sh = HB_SH[HB_SH.index("Signed releases only") - 200:]
+    assert "bootstrap-stage --bundle" in sh and "bootstrap-install --state-dir" in sh and "--os unix" in sh
+    assert sh.index("bootstrap-stage --bundle") < sh.index("bootstrap-install --state-dir")
+
+
+def test_heartbeat_ps1_step0_never_exits_or_throws():
+    """Today's updater runs heartbeat.ps1 in-process: an exit here would end today's updater too."""
+    code = _code(_step0(HB_PS1))
+    assert not re.search(r"\bexit\b|\bthrow\b|\breturn\b|\bbreak\b", code)
+    assert code.lstrip().startswith("$PaPrevEap = $ErrorActionPreference")
+    assert code.rstrip().endswith("} catch { } finally { $ErrorActionPreference = $PaPrevEap }")
+    assert code.count("try {") == 1 and "$null = & $PaPy.Source" in code and "2>$null" in code
+
+
+def test_heartbeat_ps1_has_no_carriage_returns_or_bom():
+    assert b"\r" not in HB_PS1_RAW and not HB_PS1_RAW.startswith(b"\xef\xbb\xbf")
 
 
 # ── heartbeat.ps1 and scan.ps1 (S5-3) ────────────────────────────────────────

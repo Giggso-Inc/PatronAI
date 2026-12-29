@@ -43,7 +43,7 @@ sys.path.insert(0, "src")
 
 from bootstrap   import validate_env, build_store, load_settings, build_resolver, maybe_backfill, seed_config_files
 from rule_health  import self_check_rules
-from threads      import scanner_loop, alerter_backlog, url_refresh_loop, streamlit_proc, integration_api_proc, retina_loop
+from threads      import scanner_loop, alerter_backlog, url_refresh_loop, old_path_watch_loop, streamlit_proc, integration_api_proc, retina_loop
 from jobs.hourly_rollup    import scheduler_loop as rollup_scheduler_loop
 from jobs.docs_refresh     import docs_refresh_loop
 from jobs.findings_compact import scheduler_loop as compact_scheduler_loop
@@ -218,6 +218,8 @@ def main():
         threading.Thread(target=scanner_loop,        args=(store, resolver, settings, stop), name="scanner",        daemon=True),
         threading.Thread(target=alerter_backlog,     args=(store, resolver, settings, stop), name="alerter",        daemon=True),
         threading.Thread(target=url_refresh_loop,    args=(store, stop),                     name="url_refresh",    daemon=True),
+        # Auto-update Phase 8 (D13): re-mint every urls.json when the Hub's old-path state changes.
+        threading.Thread(target=old_path_watch_loop, args=(store, stop),                     name="old_path_watch", daemon=True),
         threading.Thread(target=rollup_scheduler_loop, args=(stop, _ROLLUP_OFFSET_MIN),      name="rollup_scheduler", daemon=True),
         threading.Thread(target=compact_scheduler_loop, args=(store, stop),                   name="findings_compact", daemon=True),
         threading.Thread(target=docs_refresh_loop,   args=(stop,),                           name="docs_refresh",   daemon=True),

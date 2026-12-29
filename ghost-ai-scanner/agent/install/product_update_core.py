@@ -22,16 +22,25 @@ object, never an exception or an exit code. Commands:
     block            never take this release again
     report           the last_update the updater sends, cleaned of links and line breaks (AC-9)
     count-log        PatronAI's health counts from agent.log since the switch
+    adopt            check the installed files against the signed release of this version (Phase 8)
     state            the state, for the updater and for support
 
 It makes no network call and changes no install: the updaters do both. The canonical copy lives in
 raven-enterprise (agent/product/); each product carries it and raven_ed25519.py verbatim, and
 PINS.json holds both SHA-256s (DEC-47, D1).
+
+Phase 8 (TDD E7, design.md D6 to D8): `adopt` is the self-check of a machine whose state holds no
+signed release yet, the bootstrap that came through the old path or a fresh install. It checks the
+signed release of the installed version and its packages, then compares the installed files with the
+packages' members, and records the release and its build (the floor from then on). A bootstrap adopted
+with its pre-bootstrap copy goes through probation marked as the bootstrap: a failure is reported as
+`bootstrap:health:<signal>`, which the Hub reads as an undone bootstrap.
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import hashlib
 import importlib.util
 import json
@@ -41,6 +50,7 @@ import sys
 import tempfile
 import time
 import uuid
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -63,6 +73,8 @@ STATE_FILE = "update-state.json"
 JOURNAL_FILE = "update-journal.json"
 DEVICE_ID_FILE = "device_id"
 KEYS_FILE = "trusted_keys.json"
+BOOTSTRAP_PREFIX = "bootstrap:"
+UNVERIFIED = "bootstrap_unverified"
 
 _POSIX = os.name != "nt"
 _REPLACE_RETRIES = 5
@@ -589,7 +601,8 @@ def probation(state_dir: Path, product: str, healthy: bool, signal: Optional[str
         return {"ok": True, "verdict": "none", "in_probation": False}
     release = current["release"]
     if not healthy:
-        reason = _clean_reason(f"health:{signal or 'unknown'}")
+        prefix = BOOTSTRAP_PREFIX if current.get("bootstrap") is True else ""
+        reason = _clean_reason(f"{prefix}health:{signal or 'unknown'}")
         state["probation"] = None
         state["blocked_releases"] = ([r for r in _blocked(state) if r != release] + [release])[-BLOCKED_KEEP:]
         known = state.get("known_good") if isinstance(state.get("known_good"), dict) else {}
@@ -609,8 +622,130 @@ def probation(state_dir: Path, product: str, healthy: bool, signal: Optional[str
     state["probation"] = None
     state["known_good"] = {"release": release, "version": current.get("version"), "since": _iso(now)}
     ok = _write_state(state_dir, state)
-    return {"ok": ok, "verdict": "pass", "in_probation": False, "release": release,
-            "spare": current.get("restore")}
+    result = {"ok": ok, "verdict": "pass", "in_probation": False, "release": release,
+              "spare": current.get("restore")}
+    if current.get("bootstrap") is True:
+        result["bootstrap"] = True  # the pre-bootstrap copy can go: below the bootstrap is a reinstall
+    return result
+
+
+# ── adopt: the self-check of a machine with no signed release yet (Phase 8) ──
+
+def _member_path(name: str) -> Optional[tuple]:
+    """The parts of a zip member's relative path, or None when it is absolute or climbs out."""
+    text = name.replace("\\", "/")
+    if text.startswith("/") or re.match(r"^[A-Za-z]:", text):
+        return None
+    parts = tuple(part for part in text.split("/") if part not in ("", "."))
+    if not parts or ".." in parts:
+        return None
+    return parts
+
+
+def _sha256_of(path: Path) -> Optional[str]:
+    try:
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(CHUNK_BYTES), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _member_sha256(archive: zipfile.ZipFile, info: zipfile.ZipInfo) -> str:
+    digest = hashlib.sha256()
+    with archive.open(info) as handle:
+        for chunk in iter(lambda: handle.read(CHUNK_BYTES), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _installed_problem(package: Any, root: Path, prefix: str, skip: list[str]) -> Optional[str]:
+    """None when every member of the package (under `prefix`) is installed under `root` unchanged;
+    else the first member that isn't, as `<file>` (or `unsafe_member`, `unreadable_package`)."""
+    prefix_parts = _member_path(prefix) if prefix else ()
+    if prefix and prefix_parts is None:
+        return "unsafe_member"
+    try:
+        with zipfile.ZipFile(str(package)) as archive:
+            for info in archive.infolist():
+                if info.is_dir():
+                    continue
+                parts = _member_path(info.filename)
+                if parts is None:
+                    return "unsafe_member"
+                if parts[:len(prefix_parts)] != prefix_parts:
+                    continue
+                parts = parts[len(prefix_parts):]
+                if not parts:
+                    continue
+                relative = "/".join(parts)
+                if any(fnmatch.fnmatchcase(relative, pattern) for pattern in skip):
+                    continue
+                if _sha256_of(root.joinpath(*parts)) != _member_sha256(archive, info):
+                    return relative
+    except (OSError, zipfile.BadZipFile, RuntimeError, ValueError, EOFError):
+        return "unreadable_package"
+    return None
+
+
+def adopt(state_dir: Path, product: str, release_json: Any, signature: Any, installed_version: Any,
+          files: dict[str, str], root: Any, prefix: str = "", skip: Optional[list[str]] = None,
+          backup: Optional[str] = None, since: Optional[datetime] = None,
+          now: Optional[datetime] = None) -> dict[str, Any]:
+    """`already` when the state holds a release; `refused` with a check reason when the release or a
+    package fails its check; `unverified` with `bootstrap_unverified:<file>` when an installed file
+    differs from the package; else `adopted`, in probation as the bootstrap when `backup` is given."""
+    state = read_state(state_dir)
+    if _valid_release_id(state.get("release")):
+        return {"ok": True, "verdict": "already", "release": state["release"]}
+    raw = _read_small(release_json)
+    if raw is None:
+        return {"ok": True, "verdict": "refused", "reason": "release_json_invalid:unreadable"}
+    sig_raw = _read_small(signature)
+    try:
+        claimed = json.loads(raw.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        claimed = None
+    key_id = claimed.get("key_id") if isinstance(claimed, dict) else None
+    problem = _signature_problem(raw, sig_raw.decode("ascii", "replace") if sig_raw is not None else None,
+                                 key_id, parse_keys(_read_json(state_dir / KEYS_FILE)))
+    if problem:
+        return {"ok": True, "verdict": "refused", "reason": f"signature_invalid:{problem}"}
+    doc = claimed
+    problem = release_problem(doc)
+    if problem:
+        return {"ok": True, "verdict": "refused", "reason": f"release_json_invalid:{problem}"}
+    if doc["product"] != product:
+        return {"ok": True, "verdict": "refused", "reason": "wrong_product", "release": doc["release"]}
+    if doc["version"] != installed_version:
+        return {"ok": True, "verdict": "refused", "reason": "version_mismatch", "release": doc["release"]}
+    listed = {entry["name"]: entry for entry in doc["files"]}
+    if not files:
+        return {"ok": True, "verdict": "refused", "reason": "size_mismatch:no_package", "release": doc["release"]}
+    for name, path in files.items():
+        entry = listed.get(name)
+        problem = "size_mismatch" if entry is None else check_file(path, entry["size"], entry["sha256"])
+        if problem:
+            return {"ok": True, "verdict": "refused", "reason": problem, "release": doc["release"]}
+    root_path = Path(str(root))
+    for path in files.values():
+        problem = _installed_problem(path, root_path, prefix, list(skip or []))
+        if problem:
+            return {"ok": True, "verdict": "unverified", "release": doc["release"], "version": doc["version"],
+                    "reason": _clean_reason(f"{UNVERIFIED}:{problem}")}
+    now = now or _now()
+    state["max_build"] = max(_max_build(state), doc["build"])
+    state["release"], state["version"] = doc["release"], doc["version"]
+    if backup:
+        state["probation"] = {"release": doc["release"], "build": doc["build"], "version": doc["version"],
+                              "since": _iso(since or now), "restore": backup, "checks": 0, "bootstrap": True}
+    else:
+        state["probation"] = None
+        state["known_good"] = {"release": doc["release"], "version": doc["version"], "since": _iso(now)}
+    return {"ok": _write_state(state_dir, state), "verdict": "adopted", "release": doc["release"],
+            "build": doc["build"], "version": doc["version"], "in_probation": bool(backup)}
 
 
 # ── report and PatronAI's log counts ─────────────────────────────────────────
@@ -684,7 +819,7 @@ def _parser() -> _Parser:
     parser = _Parser(prog="product_update_core.py", add_help=False)
     parser.add_argument("command", choices=("device-id", "merge-keys", "check", "window", "journal-begin",
                                             "journal-end", "journal-pending", "switched", "probation", "block",
-                                            "report", "count-log", "state"))
+                                            "report", "count-log", "adopt", "state"))
     parser.add_argument("--state-dir", required=True)
     parser.add_argument("--product", required=True, choices=PRODUCTS)
     parser.add_argument("--incoming")
@@ -709,6 +844,9 @@ def _parser() -> _Parser:
     parser.add_argument("--log")
     parser.add_argument("--since")
     parser.add_argument("--now")
+    parser.add_argument("--root")
+    parser.add_argument("--prefix", default="")
+    parser.add_argument("--skip", action="append", default=[])
     return parser
 
 
@@ -775,6 +913,13 @@ def run(argv: list[str]) -> dict[str, Any]:
         if not args.log:
             return {"ok": False, "reason": "bad_arguments"}
         return count_log(args.log, args.since)
+    if command == "adopt":
+        files = _files(args.file)
+        since = parse_time(args.since) if args.since else None
+        if files is None or not (args.release_json and args.sig and args.root) or (args.since and since is None):
+            return {"ok": False, "reason": "bad_arguments"}
+        return adopt(state_dir, args.product, args.release_json, args.sig, args.version, files, args.root,
+                     args.prefix, args.skip, args.backup, since, now)
     return {"ok": True, "state": read_state(state_dir)}
 
 

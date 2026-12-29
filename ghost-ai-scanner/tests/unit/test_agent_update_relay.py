@@ -1,7 +1,7 @@
 # =============================================================
 # FILE: tests/unit/test_agent_update_relay.py
-# VERSION: 1.0.0
-# UPDATED: 2026-12-28
+# VERSION: 1.1.0
+# UPDATED: 2026-12-29
 # OWNER: Giggso Inc
 # PURPOSE: GET /agent/update-check and POST /agent/update-report
 #          (routers/agent_update.py, src/agent_update_relay.py): the signed
@@ -75,6 +75,14 @@ class FakeStore:
         self.signed: list[tuple[str, int]] = []
         self.put_ok = True
         self.sign_error = False
+        self.minted: list[tuple[str, str]] = []
+        self.mint_result: object = True
+
+    def write_url_bundle(self, token, os_type):
+        self.minted.append((token, os_type))
+        if isinstance(self.mint_result, Exception):
+            raise self.mint_result
+        return self.mint_result
 
     def _get(self, key):
         self.gets.append(key)
@@ -425,6 +433,68 @@ def test_a_signing_error_is_link_failed(server):
     _problem(server.check(), "link_failed")
 
 
+# ── current (Phase 8 D6): the machine's own release, for its self-check ──────
+
+CURRENT = "patronai-2026.12.1"
+CURRENT_FOLDER = f"config/HOOK_AGENTS/_updates/agent-releases/{CURRENT}/"
+
+
+def _current(**changes):
+    own = {"release": CURRENT, "build": 17, "version": "2.2.4", "release_json_key": CURRENT_FOLDER + "release.json",
+           "signature_key": CURRENT_FOLDER + "release.json.sig",
+           "files": [{"name": "bundle-unix.zip", "size": 9, "sha256": "c" * 64,
+                      "storage_key": CURRENT_FOLDER + "bundle-unix.zip"},
+                     {"name": "bundle-windows.zip", "size": 8, "sha256": "d" * 64,
+                      "storage_key": CURRENT_FOLDER + "bundle-windows.zip"}]}
+    return _target(**{**own, **changes})
+
+
+@pytest.mark.parametrize("os_name, bundle", [("linux", "bundle-unix.zip"), ("windows", "bundle-windows.zip")])
+def test_current_comes_with_links_for_the_machines_bundle(server, os_name, bundle):
+    server.answer = _answer(target=None, current=_current())
+    resp = server.check(os=os_name)
+    links = server.store.links
+    assert resp.json()["update_available"] is False
+    assert resp.json()["current"] == {
+        "release": CURRENT, "build": 17, "version": "2.2.4",
+        "release_json_url": links[CURRENT_FOLDER + "release.json"],
+        "release_json_sig_url": links[CURRENT_FOLDER + "release.json.sig"],
+        "download_url": links[CURRENT_FOLDER + bundle]}
+    assert sorted(ttl for _, ttl in server.store.signed) == [900, 900, 900]
+
+
+def test_current_and_an_offer_come_together(server):
+    server.answer = _answer(current=_current())
+    body = server.check().json()
+    assert body["update_available"] is True and body["release"] == RELEASE and body["current"]["release"] == CURRENT
+
+
+def test_current_is_passed_on_during_a_halt(server):
+    server.answer = _answer(halt=True, current=_current())
+    body = server.check().json()
+    assert body["update_available"] is False and body["current"]["release"] == CURRENT
+
+
+def test_no_current_no_field(server):
+    assert "current" not in server.check().json()
+
+
+@pytest.mark.parametrize("changes", [
+    {"release": "cowork-2026.12.1"}, {"version": "2.2"}, {"build": 0}, {"build": True},
+    {"release_json_key": FOLDER + "release.json"}, {"signature_key": CURRENT_FOLDER + "release.sig"},
+    {"files": [{"name": "bundle-unix.zip", "storage_key": FOLDER + "bundle-unix.zip"}]},
+    {"files": []}, {"files": "bundle-unix.zip"},
+])
+def test_a_current_of_the_wrong_shape_is_bad_reply(server, changes):
+    server.answer = _answer(target=None, current=_current(**changes))
+    _problem(server.check(), "bad_reply")
+
+
+def test_a_current_that_isnt_an_object_is_bad_reply(server):
+    server.answer = _answer(target=None, current="patronai-2026.12.1")
+    _problem(server.check(), "bad_reply")
+
+
 # ── binding (S4-2) ───────────────────────────────────────────────────────────
 
 def test_the_first_device_binds_the_token_and_keeps_meta(server):
@@ -543,6 +613,50 @@ def test_a_report_with_hub_down_is_kept(server):
 def test_any_2xx_means_the_hub_has_it(server):
     server.status, server.answer, server.not_json = 202, None, True
     assert server.report().json()["relayed"] is True
+
+
+# ── a bootstrap undo re-mints the machine's urls.json (D-797) ────────────────
+
+@pytest.mark.parametrize("reason", ["bootstrap:selfcheck", "bootstrap:health:heartbeat_refused"])
+def test_a_relayed_bootstrap_undo_re_mints_that_tokens_urls_json(server, reason, caplog):
+    caplog.set_level(logging.INFO, logger=relay.log.name)
+    resp = server.report(status="rolled_back", reason=reason, **{"from": "2.3.0", "to": "2.2.4"})
+    assert resp.json() == {"api": 1, "relayed": True, "reason": None}
+    assert server.store.minted == [(TOKEN, "linux")]
+    assert f"token={TOKEN[:8]}... urls.json re-minted after a bootstrap undo" in caplog.text
+    assert TOKEN not in caplog.text
+
+
+def test_the_re_mint_is_for_the_tokens_own_os(server):
+    server.add_token(TOKEN, {"recipient_email": EMAIL, "os_type": "windows"})
+    server.report(status="rolled_back", reason="bootstrap:selfcheck")
+    assert server.store.minted == [(TOKEN, "windows")]
+
+
+@pytest.mark.parametrize("status, reason", [
+    ("switched", ""),
+    ("rolled_back", "health:heartbeat_refused"),     # an ordinary release's rollback: the Hub's state decides
+    ("rolled_back", "switch_interrupted"),
+    ("failed", "bootstrap:selfcheck"),               # the copy couldn't go back: nothing was undone
+    ("failed", "bootstrap_unverified:scan.sh"),
+])
+def test_other_reports_re_mint_nothing(server, status, reason):
+    assert server.report(status=status, reason=reason).json()["relayed"] is True
+    assert server.store.minted == []
+
+
+def test_an_undo_the_hub_didnt_take_re_mints_nothing(server):
+    server.status = 500
+    assert server.report(status="rolled_back", reason="bootstrap:selfcheck").json()["relayed"] is False
+    assert server.store.minted == []
+
+
+@pytest.mark.parametrize("result", [False, None, "yes", RuntimeError("bucket down")])   # only True is a write
+def test_a_failed_re_mint_still_counts_the_report_relayed(server, result, caplog):
+    server.store.mint_result = result
+    resp = server.report(status="rolled_back", reason="bootstrap:selfcheck")
+    assert resp.json() == {"api": 1, "relayed": True, "reason": None}
+    assert "urls.json not re-minted after a bootstrap undo" in caplog.text
 
 
 def test_a_report_with_a_bad_device_id_is_kept(server):
