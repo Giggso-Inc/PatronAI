@@ -184,8 +184,10 @@ def server(monkeypatch):
     monkeypatch.delenv("RAVEN_HUB_URL", raising=False)
     monkeypatch.setenv("RAVEN_SERVER_TOKEN", SERVER_TOKEN)
     relay._last_check.clear()
+    relay._reports.clear()
     yield Server(monkeypatch)
     relay._last_check.clear()
+    relay._reports.clear()
 
 
 def _problem(resp, code):
@@ -637,6 +639,34 @@ def test_reports_arent_throttled(server):
     assert [server.report().json()["relayed"] for _ in range(3)] == [True, True, True]
 
 
+def test_more_reports_than_one_run_sends_are_too_soon(server, monkeypatch):
+    """PR #118 review: each report is a call to the Hub, and a bootstrap undo also re-mints urls.json."""
+    answers = [server.report().json() for _ in range(relay.REPORTS_PER_WINDOW + 1)]
+    assert all(answer["relayed"] for answer in answers[:-1]) and len(server.calls) == relay.REPORTS_PER_WINDOW
+    assert answers[-1] == {"api": 1, "relayed": False, "reason": "too_soon"}, "kept and sent again next run"
+    server.add_token(OTHER_TOKEN, {"recipient_email": "b@acme.com", "os_type": "linux"})
+    other = {"api": 1, "device_id": OTHER_DEVICE, "last_update": {"status": "switched", "release": RELEASE}}
+    assert server.report(body=other, headers={"X-PatronAI-Token": OTHER_TOKEN}).json()["relayed"] is True
+    monkeypatch.setattr(relay, "_reports", {token: (began - relay.THROTTLE_SECONDS, count)
+                                            for token, (began, count) in relay._reports.items()})
+    assert server.report().json()["relayed"] is True
+
+
+def test_the_report_throttle_forgets_old_tokens(monkeypatch):
+    monkeypatch.setattr(relay, "_THROTTLE_KEEP", 3)
+    monkeypatch.setattr(relay, "_reports", {})
+    for n in range(3):
+        relay._throttle_reports(f"t{n}", now=0.0)
+    relay._throttle_reports("fresh", now=100.0)
+    assert set(relay._reports) == {"fresh"}
+
+
+def test_the_updaters_send_no_more_reports_than_a_window_takes():
+    for name in ("apply_update.sh", "apply_update.ps1"):
+        text = (Path(__file__).resolve().parents[2] / "agent" / "install" / name).read_text(encoding="utf-8")
+        assert f"-lt {relay.REPORTS_PER_WINDOW}" in text, name
+
+
 def test_the_throttle_forgets_old_tokens(server, monkeypatch):
     monkeypatch.setattr(relay, "_THROTTLE_KEEP", 3)
     for n in range(3):
@@ -718,6 +748,13 @@ def test_the_re_mint_is_for_the_tokens_own_os(server):
 def test_other_reports_re_mint_nothing(server, status, reason):
     assert server.report(status=status, reason=reason).json()["relayed"] is True
     assert server.store.minted == []
+
+
+def test_undos_beyond_the_throttle_re_mint_nothing(server):
+    """PR #118 review: a token that keeps reporting undos can't keep the server writing urls.json."""
+    for _ in range(relay.REPORTS_PER_WINDOW + 5):
+        server.report(status="rolled_back", reason="bootstrap:health:heartbeat_missing")
+    assert len(server.store.minted) == len(server.calls) == relay.REPORTS_PER_WINDOW
 
 
 def test_an_undo_the_hub_didnt_take_re_mints_nothing(server):

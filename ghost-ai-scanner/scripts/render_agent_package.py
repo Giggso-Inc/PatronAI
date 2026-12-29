@@ -33,6 +33,8 @@
 #                       INLINE_<NAME> (raw, for the sh template's quoted
 #                       heredocs) and INLINE_<NAME>_B64 (for the ps1 template)
 #                       - auto-update Phase 7 slice 5, Odoo task 20138.
+#   v1.7.1  2026-12-29  Refuses while agent-trusted-keys.json has no usable key:
+#                       that machine could never update (PR #117 review).
 # =============================================================
 
 import base64
@@ -41,6 +43,7 @@ import os
 from pathlib import Path
 
 from build_agent_artifacts import _build_macos_dmg, _build_windows_exe
+from release_keys          import key_problem
 from scan_fragment_loader  import load_scan_fragments
 from store.agent_store     import _hub_base_url
 
@@ -124,6 +127,9 @@ def render_agent_package(
         return {"success": False, "error": f"Template not found: {SH_TEMPLATE}"}
     if not PS1_TEMPLATE.exists():
         return {"success": False, "error": f"Template not found: {PS1_TEMPLATE}"}
+    problem = key_problem(TEMPLATE_DIR)
+    if problem:
+        return {"success": False, "error": problem}
 
     try:
         # otp_override lets a trusted caller (Raven Hub) mirror its own OTP

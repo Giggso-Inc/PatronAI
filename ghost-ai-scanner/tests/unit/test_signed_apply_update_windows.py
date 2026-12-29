@@ -101,7 +101,7 @@ def test_the_switch_checks_go_in_the_same_order():
     ps_steps = ["backup_failed", 'Invoke-Core "journal-begin"', "Install-File", "Write-Version", "Test-NewUpdater",
                 "Test-NewHeartbeat", "Start-Sleep", "Test-NewHeartbeat", "Test-NewScan"]
     sh_steps = ["backup_failed", "core journal-begin", "install_file", "write_version", "updater_ok",
-                "heartbeat_ok", "sleep", "heartbeat_ok", "scan_ok"]
+                "until heartbeat_ok", "sleep", "scan_ok"]
     for text, steps in ((ps_switch, ps_steps), (sh_switch, sh_steps)):
         at, places = 0, []
         for step in steps:
@@ -133,6 +133,8 @@ def test_the_same_limits():
     assert "$LockStaleSec = 7200" in PS1 and "LOCK_STALE_S=7200" in SH
     assert "$KeepBackups  = 3" in PS1 and "KEEP_BACKUPS=3" in SH
     assert "PATRONAI_HEARTBEAT_RETRY_S" in PS1 and "PATRONAI_HEARTBEAT_RETRY_S" in SH
+    assert "$HeartbeatRetries = 3" in PS1 and "HEARTBEAT_RETRIES=3" in SH
+    assert "$HeartbeatRetryS = 60" in PS1 and "PATRONAI_HEARTBEAT_RETRY_S:-60}" in SH
     assert '"--os", "windows"' in PS1 and "--os unix" in SH
     assert '"bundle-windows.zip"' in PS1 and '"bundle-unix.zip"' in SH
     assert "-lt 25" in PS1 and "-lt 25" in SH

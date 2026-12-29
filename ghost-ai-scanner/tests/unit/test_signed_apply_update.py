@@ -224,9 +224,9 @@ def test_a_bad_bundle_changes_nothing(machine, server, case):
 # ── checks after the switch ──────────────────────────────────────────────────
 
 def test_a_refused_heartbeat_rolls_back_and_blocks_the_release(machine, server):
-    server.heartbeat_statuses = [500, 500]
+    server.heartbeat_statuses = [500] * 4
     machine.run()
-    assert _all_old(machine) and server.heartbeats == 2, "one retry"
+    assert _all_old(machine) and server.heartbeats == 4, "three retries"
     assert server.statuses == ["rolled_back"] and server.reasons == ["health:heartbeat"]
     last = server.reports[0]["last_update"]
     assert (last["from"], last["to"]) == (NEW_VERSION, OLD_VERSION)
@@ -238,10 +238,18 @@ def test_a_refused_heartbeat_rolls_back_and_blocks_the_release(machine, server):
     assert server.downloads.count("bundle-unix.zip") == 1
 
 
-def test_one_refused_heartbeat_is_retried(machine, server):
-    server.heartbeat_statuses = [503]
+@pytest.mark.parametrize("refused", [1, 3])
+def test_a_few_refused_heartbeats_dont_cost_the_release(machine, server, refused):
+    """PR #117 review: a rollback blocks the release on this machine for good."""
+    server.heartbeat_statuses = [503] * refused
     machine.run()
-    assert machine.version() == NEW_VERSION and server.heartbeats == 2 and server.statuses == ["switched"]
+    assert machine.version() == NEW_VERSION and server.statuses == ["switched"]
+    assert server.heartbeats == refused + 1 and RELEASE not in machine.state().get("blocked_releases", [])
+
+
+def test_the_heartbeat_retries_last_minutes_not_seconds():
+    text = (INSTALL / "apply_update.sh").read_text(encoding="utf-8")
+    assert "HEARTBEAT_RETRIES=3\n" in text and 'HEARTBEAT_RETRY_S="${PATRONAI_HEARTBEAT_RETRY_S:-60}"' in text
 
 
 @pytest.mark.parametrize("probe,edit", [

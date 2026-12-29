@@ -23,6 +23,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "scripts"
 from render_agent_package import render_agent_package
 
 
+@pytest.fixture(autouse=True)
+def _release_keys_are_there(monkeypatch):
+    """The shipped key file is empty until the key ceremony, and then nothing renders (test_release_keys.py)."""
+    monkeypatch.setattr("render_agent_package.key_problem", lambda _folder: None)
+
+
 # ── Fixtures ──────────────────────────────────────────────────
 
 def _make_store(token: str = "test-token-123") -> MagicMock:

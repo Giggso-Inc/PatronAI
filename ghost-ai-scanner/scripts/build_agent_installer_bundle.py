@@ -37,6 +37,8 @@ import zipfile
 from pathlib import Path
 from typing import Optional
 
+from release_keys import key_problem
+
 log = logging.getLogger("marauder-scan.build_agent_installer_bundle")
 
 TEMPLATE_DIR = Path(__file__).parent.parent / "agent" / "install"
@@ -125,6 +127,9 @@ def build_and_publish(store, agent_version: Optional[str] = None) -> dict:
     )
     if not version:
         return {"success": False, "error": "agent/AGENT_VERSION is empty or missing"}
+    problem = key_problem(TEMPLATE_DIR)
+    if problem:
+        return {"success": False, "error": problem}
 
     files = _all_install_files()
     if not files:

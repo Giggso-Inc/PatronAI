@@ -43,7 +43,8 @@ $BackupPrefix = "_backup_"
 $KeepBackups  = 3
 $LockStaleSec = 7200
 $KeysName     = "agent-trusted-keys.json"   # merged, never switched: left out of adopt's comparison
-$HeartbeatRetryS = 10
+$HeartbeatRetries = 3
+$HeartbeatRetryS = 60
 if ($env:PATRONAI_HEARTBEAT_RETRY_S -match '^\d{1,3}$') { $HeartbeatRetryS = [int]$env:PATRONAI_HEARTBEAT_RETRY_S }
 
 if (-not (Test-Path $ConfigPath)) { exit 0 }
@@ -481,9 +482,10 @@ function Invoke-Switch {
     }
     if (-not (Write-Version $script:TargetVersion)) { $script:Reason = "install_failed"; return $false }
     if (-not (Test-NewUpdater)) { $script:Reason = "verify:updater"; return $false }
-    # One retry: a rollback blocks this release on this machine, so one network blip shouldn't cost it (S5-4).
+    # A rollback blocks this release on this machine, so a few minutes without a network, as on a laptop that just
+    # woke up, shouldn't cost it (S5-4).
     $SmokeOk = Test-NewHeartbeat
-    if (-not $SmokeOk) {
+    for ($Try = 0; (-not $SmokeOk) -and ($Try -lt $HeartbeatRetries); $Try++) {
         Start-Sleep -Seconds $HeartbeatRetryS
         $SmokeOk = Test-NewHeartbeat
     }

@@ -20,6 +20,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -511,7 +512,13 @@ def test_bundle_lists_match_the_helper(os_name, files):
 def test_build_only_command_writes_both_bundles_in_signed_mode(tmp_path):
     env = {**os.environ, bundle_builder.SIGNED_MODE_ENV: "signed", "MARAUDER_SCAN_BUCKET": "",
            "OBJECT_BUCKET": ""}
-    done = subprocess.run([sys.executable, str(REPO / "scripts" / "build_agent_update_bundle.py"),
+    repo = tmp_path / "repo"   # a copy with a release key: the shipped file has none until the key ceremony
+    for folder in ("scripts", "agent"):
+        shutil.copytree(REPO / folder, repo / folder, ignore=shutil.ignore_patterns("__pycache__"))
+    key = {"key_id": "patronai-test-1", "algorithm": "Ed25519", "status": "active",
+           "public_key": base64.b64encode(bytes(32)).decode()}
+    (repo / "agent" / "install" / pu.KEYS_FILE).write_text(json.dumps({"version": 1, "keys": [key]}))
+    done = subprocess.run([sys.executable, str(repo / "scripts" / "build_agent_update_bundle.py"),
                            "--out-dir", str(tmp_path / "out")], env=env, capture_output=True, text=True,
                           timeout=120, check=False)
     assert done.returncode == 0, done.stderr

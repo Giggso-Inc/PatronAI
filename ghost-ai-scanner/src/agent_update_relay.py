@@ -1,6 +1,6 @@
 # =============================================================
 # FILE: src/agent_update_relay.py
-# VERSION: 1.3.1
+# VERSION: 1.3.2
 # UPDATED: 2026-12-29
 # OWNER: Giggso Inc
 # PURPOSE: Relay a PatronAI machine's signed-update check and its update
@@ -31,7 +31,9 @@
 #            carry the server token to another host), through the server's
 #            own proxy settings. At most one check per token per minute
 #            reaches the Hub (per server process): a cheap throttle, like
-#            /agent/url-refresh's, not a rate limit.
+#            /agent/url-refresh's, not a rate limit. Reports: at most 25 per
+#            token per minute, as many as one updater run sends; the rest
+#            wait on the machine (`too_soon`).
 #          - LOGS carry the token's first 8 characters, the device ID, the
 #            outcome and the Hub's HTTP status: never the install token,
 #            the server token, a link or a storage key.
@@ -58,6 +60,7 @@
 #   v1.2.0  2026-12-29  The check passes the Hub's `current` on, with links (Phase 8 D6).
 #   v1.3.0  2026-12-29  A relayed bootstrap undo re-mints the token's urls.json (D-797).
 #   v1.3.1  2026-12-29  The binding is claimed in device.json, not written into meta.json (PR #117 review).
+#   v1.3.2  2026-12-29  Reports are throttled too (PR #118 review).
 # =============================================================
 from __future__ import annotations
 
@@ -80,6 +83,7 @@ RELAY_API = 1
 TIMEOUT_SECONDS = 10
 LINK_TTL_SECONDS = 900
 THROTTLE_SECONDS = 60
+REPORTS_PER_WINDOW = 25     # apply_update.* sends at most this many in one run
 # store.agent_store.HOOK_AGENTS_PREFIX, kept here because importing the store package loads polars
 # (tests/unit/test_agent_update_relay.py checks the two agree).
 HOOK_AGENTS_PREFIX = "config/HOOK_AGENTS"
@@ -114,6 +118,7 @@ _REASON_RE = re.compile(r"^[a-z_]{1,40}$")
 _COHORT_RE = re.compile(r"^[a-z_]{1,20}$")
 
 _last_check: dict[str, float] = {}
+_reports: dict[str, tuple[float, int]] = {}     # token -> (when its window began, reports in it)
 _last_check_lock = threading.Lock()
 _settings_cache: dict[str, tuple[float, dict | None]] = {}
 
@@ -212,6 +217,22 @@ def _throttle(token: str, now: Optional[float] = None) -> None:
             for old in [key for key, at in _last_check.items() if now - at >= THROTTLE_SECONDS]:
                 del _last_check[old]
         _last_check[token] = now
+
+
+def _throttle_reports(token: str, now: Optional[float] = None) -> None:
+    """At most REPORTS_PER_WINDOW reports per token per THROTTLE_SECONDS reach the Hub, per server process.
+    The updater keeps a refused one and sends it again."""
+    now = time.monotonic() if now is None else now
+    with _last_check_lock:
+        began, count = _reports.get(token, (now, 0))
+        if now - began >= THROTTLE_SECONDS:
+            began, count = now, 0
+        if count >= REPORTS_PER_WINDOW:
+            raise RelayProblem("too_soon")
+        if len(_reports) >= _THROTTLE_KEEP:
+            for old in [key for key, (at, _count) in _reports.items() if now - at >= THROTTLE_SECONDS]:
+                del _reports[old]
+        _reports[token] = (began, count + 1)
 
 
 def hub_configured() -> bool:
@@ -470,6 +491,7 @@ def report(store, token: str, meta: dict, *, device_id: Any, last_update: dict[s
         if canonical is None:
             raise RelayProblem("bad_device_id")
         _bind(store, token, canonical)
+        _throttle_reports(token)
         hub, server_token = _hub_settings()
         user = _email(meta)
         _post(hub, server_token, REPORT_PATH,
